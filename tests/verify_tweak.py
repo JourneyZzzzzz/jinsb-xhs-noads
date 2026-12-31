@@ -376,6 +376,31 @@ def main():
             if cname.startswith("+"):
                 errors.append(f"{name}: filter() cannot target class method {cname} {sel} in jinsb 2.0")
 
+        if pid == "com.ephs.wbnoads":
+            # Reconstruct WBS3_FEED_KEEP identically to WBNoAds/tweak.js and check balanced parens + guards
+            def wb_is_var(v, name):
+                return f'CAST({v}, "NSString") BEGINSWITH "<{name}:"'
+            def wb_status(expr):
+                return (
+                    f'{expr} != nil AND {wb_is_var(expr, "WBStatus")} AND ('
+                    f'{expr}.isAd == YES OR {expr}.adState == 1 OR '
+                    f'{expr}.statusTypeName CONTAINS "广告" OR '
+                    f'{expr}.statusTypeName CONTAINS "廣告" OR '
+                    f'{expr}.statusTypeName CONTAINS "推广" OR '
+                    f'{expr}.statusTypeName CONTAINS "热推")'
+                )
+            def wb_vd(v):
+                vd = f'{v}.viewData'
+                vdg = f'({wb_is_var(vd, "WBS3FeedCardData")} OR {wb_is_var(vd, "WBS3PicCellCardData")} OR {wb_is_var(vd, "WBS3SpanCardViewData")})'
+                return f'{vd} != nil AND {vdg} AND ({wb_status(vd + ".status")})'
+            cg = f'(NOT ({wb_is_var("SELF", "WBSCellCardGroup")}) OR SUBQUERY(SELF.cards, $c, ({wb_is_var("$c", "WBS3FeedCard")} OR {wb_is_var("$c", "WBS3PicCellCard")} OR {wb_is_var("$c", "WBS3CellSpanCard")}) AND {wb_vd("$c")}).@count == 0)'
+            dg = f'(NOT ({wb_is_var("SELF", "WBS3CategoryDummyGroupModel")}) OR SUBQUERY(SELF.subItems, $m, {wb_is_var("$m", "WBS3CategoryCellModel")} AND {wb_vd("$m")}).@count == 0)'
+            dm = f'(NOT ({wb_is_var("SELF", "WBS3CategoryCellModel")}) OR NOT ({wb_vd("SELF")})) AND (NOT ({wb_is_var("SELF", "WBStatus")}) OR NOT ({wb_status("SELF")}))'
+            wb_pred = " AND ".join([cg, dg, dm])
+            check_balanced(wb_pred, f"{name}/WBS3_FEED_KEEP", errors)
+            if 'CAST(SELF, "NSString") BEGINSWITH' not in wb_pred:
+                errors.append(f"{name}/WBS3_FEED_KEEP: missing CAST class guard")
+
         if pid == "com.ephs.xhsnoads":
             preds = eval_xhs_predicate_constants(js_text)
             for pname, pred in preds.items():
