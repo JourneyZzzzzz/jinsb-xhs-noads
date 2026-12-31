@@ -5,13 +5,13 @@
   {
    "id": "com.ephs.xhsnoads",
    "name": "小红书去广告",
-   "version": "1.0.1",
+   "version": "1.0.2",
    "author": "EPHS",
    "description": "屏蔽小红书开屏广告、首页/发现信息流广告、视频流与中插广告、搜索结果广告及评论区广告，各项支持独立开关。",
    "section": "Apps",
    "app": "com.xingin.discover",
-   "file": "packages/com.ephs.xhsnoads-1.0.1.json",
-   "sha256": "528494acc339080c647e6cd3931c73b5e8e72b812e98bb25dc9513973ecf858c",
+   "file": "packages/com.ephs.xhsnoads-1.0.2.json",
+   "sha256": "1f061cb388ace5416c3c71dda58038da16176a4526439e80f42f8281da16da1a",
    "icon": "icons/com.ephs.xhsnoads.png"
   }
  ],

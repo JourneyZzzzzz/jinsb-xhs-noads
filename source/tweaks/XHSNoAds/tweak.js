@@ -10,7 +10,7 @@
 //     因返回不可变 NSArray，仅用于接收 NSArray 的方法，绝不用于 NSMutableArray setter。
 //   - hook() 仅在主线程触发 JS 回调（后台线程自动直通原方法），此处仅用于补充拦截自定义 description 的模型。
 
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 let logBudget = 200;
 const say = msg => {
   if (logBudget > 0) {
@@ -138,9 +138,12 @@ const HOME_PURE_AD_CLASSES = [
 ];
 
 // 首页/发现流保留条件（保留非广告项）
+// 实机日志证实 XYEXExploreNote 重写了 -description，格式为 "NoteId:...,NoteTitle:...,UserId:..."，
+// 因此同时匹配 "NoteId:" 与 "<XYEXExploreNote:" 前缀。
+const isExploreNote = `(CAST(SELF, "NSString") BEGINSWITH "NoteId:" OR ${isClass("XYEXExploreNote")})`;
 const HOME_FEED_KEEP = [
   dropClasses(HOME_PURE_AD_CLASSES),
-  `(NOT (${isClass("XYEXExploreNote")}) OR (SELF.isAds == NO AND SELF.adsInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))`,
+  `(NOT (${isExploreNote}) OR (SELF.isAds == NO AND SELF.adsInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))`,
   `(NOT (${isClass("XYEXLiveNote")}) OR (SELF.isAds == NO AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))`,
   `(NOT (${isClass("XYEXLiveV2Note")}) OR (SELF.isAds == NO AND SELF.adsInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))`,
   `(NOT (${isClass("XYPHFeedNote")}) OR (SELF.adsInfo == nil AND SELF.adInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))`,
@@ -171,6 +174,9 @@ const SEARCH_KEEP = [
 const FILTER_GROUPS = {
   homefeed: [
     ["XYIndepHomeFeedDataSource", "validateModels:", 0, HOME_FEED_KEEP],
+    ["XYIndepHomeFeedDataSource", "filterDeDupNotesIfNeeded:", 0, HOME_FEED_KEEP],
+    ["XYIndepHomeFeedDataSource", "filterDuplicateLive:isRefresh:", 0, HOME_FEED_KEEP],
+    ["XYIndepHomeFeedDataSource", "filterWeakNetNodes:", 0, HOME_FEED_KEEP],
     ["XYEXExploreNotesViewModel", "addNotes:", 0, HOME_FEED_KEEP],
     ["XYEXExploreNotesViewModel", "populateWithNotes:fromCache:", 0, HOME_FEED_KEEP],
   ],
@@ -298,13 +304,12 @@ if (hasMethod("XYIndepHomeFeedDataSource", "appendModels:")) {
 //    用以确认过滤是否命中以及 XYEXExploreNote.description() 的真实格式。
 // ============================================================================
 let probeScans = 0;
-let lastSummary = "";
+const lastSummaries = {};
 
 function summarizeItems(tag, items) {
   if (!Array.isArray(items) || !items.length) return;
   const counts = {};
   let adCount = 0;
-  let sampleDesc = "";
   for (const item of items) {
     if (!item || typeof item !== "object" || !item.__h) continue;
     let cname = "unknown";
@@ -313,15 +318,11 @@ function summarizeItems(tag, items) {
     if (ad) adCount++;
     const key = cname + (ad ? "[AD]" : "");
     counts[key] = (counts[key] || 0) + 1;
-    if (!sampleDesc && cname === "XYEXExploreNote") {
-      try { sampleDesc = String(item.description()).slice(0, 64).replace(/\s+/g, " "); } catch (e) {}
-    }
   }
   const line = `${tag}: total=${items.length} adsLeft=${adCount} types=${JSON.stringify(counts)}`;
-  if (line !== lastSummary) {
-    lastSummary = line;
+  if (line !== lastSummaries[tag]) {
+    lastSummaries[tag] = line;
     debugLog(line);
-    if (sampleDesc) debugLog(`XYEXExploreNote.description="${sampleDesc}"`);
   }
 }
 
@@ -408,7 +409,7 @@ function applyPrefs() {
   }
   if (pref("probe")) {
     probeScans = 0;
-    lastSummary = "";
+    for (const k in lastSummaries) delete lastSummaries[k];
   }
   debugLog(
     `prefs synced: splash=${!!pref("splash")} homefeed=${!!pref("homefeed")} ` +

@@ -127,9 +127,10 @@ def eval_predicate_constants(js: str):
     home_pure = extract_array("HOME_PURE_AD_CLASSES")
     search_pure = extract_array("SEARCH_PURE_AD_CLASSES")
 
+    is_explore = f'(CAST(SELF, "NSString") BEGINSWITH "NoteId:" OR {is_cls("XYEXExploreNote")})'
     home_pred = " AND ".join([
         drop_cls(home_pure),
-        f'(NOT ({is_cls("XYEXExploreNote")}) OR (SELF.isAds == NO AND SELF.adsInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))',
+        f'(NOT ({is_explore}) OR (SELF.isAds == NO AND SELF.adsInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))',
         f'(NOT ({is_cls("XYEXLiveNote")}) OR (SELF.isAds == NO AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))',
         f'(NOT ({is_cls("XYEXLiveV2Note")}) OR (SELF.isAds == NO AND SELF.adsInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))',
         f'(NOT ({is_cls("XYPHFeedNote")}) OR (SELF.adsInfo == nil AND SELF.adInfo == nil AND (SELF.isAdsNumber == nil OR SELF.isAdsNumber.intValue == 0)))',
