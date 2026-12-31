@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Offline verification for XHSNoAds jinsb 2.0 plugin source."""
+"""Offline verification for jinsb 2.0 multi-tweak plugin source (XHSNoAds + WBNoAds)."""
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "source"
-TWEAK_DIR = SRC_DIR / "tweaks" / "XHSNoAds"
+TWEAKS_DIR = SRC_DIR / "tweaks"
 PUBLIC_DIR = ROOT / "public"
+DOCS_DIR = ROOT / "docs"
+INLINE_FILE = ROOT / "xhs-noads-repo.json"
 
 # Matches jinsb Script.m fixed_make():
 #   strchr(one ? "Bc" : "vBcCsSiIlLqQ@#*^", r)
@@ -25,13 +26,11 @@ def parse_objc_type_tokens(encoding: str):
     i = 0
     n = len(encoding)
     while i < n:
-        # skip digits (frame size / offsets)
         while i < n and encoding[i].isdigit():
             i += 1
         if i >= n:
             break
         start = i
-        # qualifiers
         while i < n and encoding[i] in "rnNoORV":
             i += 1
         if i >= n:
@@ -96,8 +95,123 @@ def check_balanced(text: str, label: str, errors: list):
         errors.append(f"{label}: unbalanced parentheses (depth={depth})")
 
 
+def check_js_delimiters(js: str, label: str, errors: list):
+    """Lightweight lexer check for balanced (), {}, [] in JS (ignoring strings, templates, comments, regexes)."""
+    stack = []
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    closers = set(")}]")
+    i = 0
+    n = len(js)
+    prev_sig = ""
+    while i < n:
+        ch = js[i]
+        nxt = js[i + 1] if i + 1 < n else ""
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i = js.find("\n", i)
+            if i == -1:
+                break
+            i += 1
+            continue
+        # Block comment
+        if ch == "/" and nxt == "*":
+            end = js.find("*/", i + 2)
+            if end == -1:
+                errors.append(f"{label}: unclosed block comment")
+                return
+            i = end + 2
+            continue
+        # Strings
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if js[i] == "\\":
+                    i += 2
+                    continue
+                if js[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            prev_sig = "s"
+            continue
+        # Template literal (handles simple ${...} nesting)
+        if ch == "`":
+            i += 1
+            while i < n:
+                if js[i] == "\\":
+                    i += 2
+                    continue
+                if js[i] == "`":
+                    i += 1
+                    break
+                if js[i] == "$" and i + 1 < n and js[i + 1] == "{":
+                    # Track inner expression balance until matching }
+                    i += 2
+                    inner = 1
+                    while i < n and inner > 0:
+                        if js[i] in ("'", '"'):
+                            q = js[i]
+                            i += 1
+                            while i < n:
+                                if js[i] == "\\":
+                                    i += 2
+                                    continue
+                                if js[i] == q:
+                                    i += 1
+                                    break
+                                i += 1
+                            continue
+                        if js[i] == "{":
+                            inner += 1
+                        elif js[i] == "}":
+                            inner -= 1
+                        i += 1
+                    continue
+                i += 1
+            prev_sig = "s"
+            continue
+        # Regex literal heuristic
+        if ch == "/" and prev_sig in ("", "(", "[", "{", ",", "=", ":", "!", "&", "|", "?", ";", "\n"):
+            i += 1
+            in_cls = False
+            while i < n:
+                if js[i] == "\\":
+                    i += 2
+                    continue
+                if js[i] == "[":
+                    in_cls = True
+                elif js[i] == "]":
+                    in_cls = False
+                elif js[i] == "/" and not in_cls:
+                    i += 1
+                    while i < n and js[i].isalpha():
+                        i += 1
+                    break
+                i += 1
+            prev_sig = "r"
+            continue
+        if ch in pairs:
+            stack.append((ch, i))
+            prev_sig = ch
+        elif ch in closers:
+            if not stack or pairs[stack[-1][0]] != ch:
+                line = js.count("\n", 0, i) + 1
+                errors.append(f"{label}: mismatched '{ch}' at line {line}")
+                return
+            stack.pop()
+            prev_sig = ch
+        elif not ch.isspace():
+            prev_sig = ch
+        i += 1
+    if stack:
+        op, pos = stack[-1]
+        line = js.count("\n", 0, pos) + 1
+        errors.append(f"{label}: unclosed '{op}' at line {line}")
+
+
 def extract_tweak_hooks(js: str):
-    """Parse ALWAYS_GROUPS, FILTER_GROUPS, and direct hook() calls from tweak.js."""
+    """Parse ALWAYS_GROUPS, FILTER_GROUPS, direct hook(), and installHook() calls from tweak.js."""
     always_entries = re.findall(
         r'\[\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*([01])\s*\]', js
     )
@@ -105,14 +219,14 @@ def extract_tweak_hooks(js: str):
         r'\[\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*([A-Z0-9_]+)\s*\]', js
     )
     hook_entries = re.findall(
-        r'hook\(\s*"([^"]+)"\s*,\s*"([^"]+)"', js
+        r'(?:hook|installHook)\(\s*"([^"]+)"\s*,\s*"([^"]+)"', js
     )
     pref_keys = set(re.findall(r'pref\(\s*"([^"]+)"\s*\)', js))
     return always_entries, filter_entries, hook_entries, pref_keys
 
 
-def eval_predicate_constants(js: str):
-    """Reconstruct the 3 NSPredicate strings identically to tweak.js for syntax checking."""
+def eval_xhs_predicate_constants(js: str):
+    """Reconstruct XHSNoAds NSPredicate strings identically to tweak.js for syntax checking."""
     def is_cls(name):
         return f'CAST(SELF, "NSString") BEGINSWITH "<{name}:"'
 
@@ -152,6 +266,48 @@ def eval_predicate_constants(js: str):
     }
 
 
+def validate_static_dir(out_dir: Path, source_tweaks: dict, errors: list):
+    label = out_dir.name
+    repo_path = out_dir / "repo.json"
+    if not repo_path.is_file():
+        errors.append(f"{label}/repo.json missing (run tools/make_source.py first)")
+        return
+    repo_bytes = repo_path.read_bytes()
+    if len(repo_bytes) > 8 * 1024 * 1024:
+        errors.append(f"{label}/repo.json exceeds jinsb 8MB kMaxIndex limit")
+    repo = json.loads(repo_bytes.decode("utf-8"))
+    pkgs = repo.get("packages", [])
+    if len(pkgs) != len(source_tweaks):
+        errors.append(f"{label}/repo.json has {len(pkgs)} package(s), expected {len(source_tweaks)}")
+    seen_ids = set()
+    for p in pkgs:
+        pid = p.get("id")
+        if pid not in source_tweaks:
+            errors.append(f"{label}/repo.json unexpected package id {pid}")
+            continue
+        seen_ids.add(pid)
+        pkg_file = out_dir / p["file"]
+        if not pkg_file.is_file():
+            errors.append(f"{label}: missing package file {p['file']}")
+        else:
+            data = pkg_file.read_bytes()
+            if len(data) > 2 * 1024 * 1024:
+                errors.append(f"{label}/{p['file']} exceeds jinsb 2MB kMaxPackage limit")
+            actual_sha = hashlib.sha256(data).hexdigest()
+            if actual_sha != p.get("sha256"):
+                errors.append(f"{label}/{pid} SHA256 mismatch: repo={p.get('sha256')} actual={actual_sha}")
+            body = json.loads(data.decode("utf-8"))
+            if body.get("script") != source_tweaks[pid]["js"]:
+                errors.append(f"{label}/{pid} script out of sync with source tweak.js")
+        if p.get("icon") and not (out_dir / p["icon"]).is_file():
+            errors.append(f"{label}: missing icon file {p['icon']}")
+    missing = set(source_tweaks) - seen_ids
+    if missing:
+        errors.append(f"{label}/repo.json missing packages: {sorted(missing)}")
+    if repo.get("icon") and not (out_dir / repo["icon"]).is_file():
+        errors.append(f"{label}: missing source icon {repo['icon']}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--metadata", help="Optional path to com.xingin.discover objc_metadata.json")
@@ -159,142 +315,144 @@ def main():
 
     errors = []
 
-    # 1. Validate source files & built public/ artifacts
     src_json = json.loads((SRC_DIR / "source.json").read_text(encoding="utf-8"))
-    pkg_json = json.loads((TWEAK_DIR / "package.json").read_text(encoding="utf-8"))
-    js_text = (TWEAK_DIR / "tweak.js").read_text(encoding="utf-8")
-
     assert src_json.get("name"), "source.json missing name"
-    assert pkg_json.get("app") == "com.xingin.discover", "package.json app must be com.xingin.discover"
 
-    repo_path = PUBLIC_DIR / "repo.json"
-    if not repo_path.is_file():
-        errors.append("public/repo.json missing (run tools/make_source.py first)")
-    else:
-        repo_bytes = repo_path.read_bytes()
-        if len(repo_bytes) > 8 * 1024 * 1024:
-            errors.append("repo.json exceeds jinsb 8MB kMaxIndex limit")
-        repo = json.loads(repo_bytes.decode("utf-8"))
-        if len(repo.get("packages", [])) != 1:
-            errors.append(f"Expected 1 package in repo.json, got {len(repo.get('packages', []))}")
-        else:
-            p = repo["packages"][0]
-            pkg_file = PUBLIC_DIR / p["file"]
-            if not pkg_file.is_file():
-                errors.append(f"Missing package file {pkg_file}")
-            else:
-                data = pkg_file.read_bytes()
-                if len(data) > 2 * 1024 * 1024:
-                    errors.append("package json exceeds jinsb 2MB kMaxPackage limit")
-                actual_sha = hashlib.sha256(data).hexdigest()
-                if actual_sha != p.get("sha256"):
-                    errors.append(f"SHA256 mismatch: repo={p.get('sha256')} actual={actual_sha}")
-                body = json.loads(data.decode("utf-8"))
-                if body.get("script") != js_text:
-                    errors.append("public package script out of sync with source tweak.js")
-            if p.get("icon") and not (PUBLIC_DIR / p["icon"]).is_file():
-                errors.append(f"Missing icon file {p['icon']}")
-        if repo.get("icon") and not (PUBLIC_DIR / repo["icon"]).is_file():
-            errors.append(f"Missing source icon {repo['icon']}")
+    # Discover all source tweaks
+    source_tweaks = {}
+    for d in sorted(TWEAKS_DIR.iterdir()):
+        if not d.is_dir() or not (d / "package.json").is_file():
+            continue
+        pkg = json.loads((d / "package.json").read_text(encoding="utf-8"))
+        js = (d / "tweak.js").read_text(encoding="utf-8")
+        source_tweaks[pkg["id"]] = {"dir": d.name, "pkg": pkg, "js": js}
 
-    # 2. Extract hooks & verify prefs alignment
-    always_entries, filter_entries, hook_entries, pref_keys = extract_tweak_hooks(js_text)
-    declared_prefs = {r["key"] for r in pkg_json.get("prefs", []) if r.get("kind") != "note"}
-    missing_prefs = pref_keys - declared_prefs
-    if missing_prefs:
-        errors.append(f"tweak.js reads undeclared prefs: {sorted(missing_prefs)}")
+    assert source_tweaks, "No tweaks found under source/tweaks/"
 
-    # Ensure no selector is registered twice across always / filter / hook
-    seen_targets = {}
-    for kind, cname, sel in (
-        [("always", c, s) for c, s, _ in always_entries]
-        + [("filter", c, s) for c, s, _, _ in filter_entries]
-        + [("hook", c, s) for c, s in hook_entries]
-    ):
-        key = (cname, sel)
-        if key in seen_targets:
-            errors.append(f"Duplicate target {cname} {sel} ({seen_targets[key]} and {kind})")
-        seen_targets[key] = kind
+    # 1. Validate built static directories & inline JSON
+    validate_static_dir(PUBLIC_DIR, source_tweaks, errors)
+    if DOCS_DIR.is_dir():
+        validate_static_dir(DOCS_DIR, source_tweaks, errors)
+    if INLINE_FILE.is_file():
+        ib = INLINE_FILE.read_bytes()
+        if len(ib) > 8 * 1024 * 1024:
+            errors.append("inline repo exceeds jinsb 8MB kMaxIndex limit")
+        irepo = json.loads(ib.decode("utf-8"))
+        ipkgs = {p["id"]: p for p in irepo.get("packages", [])}
+        if set(ipkgs) != set(source_tweaks):
+            errors.append(f"inline repo package ids mismatch: {sorted(ipkgs)} vs {sorted(source_tweaks)}")
+        for pid, info in source_tweaks.items():
+            if pid in ipkgs and ipkgs[pid].get("script") != info["js"]:
+                errors.append(f"inline repo {pid} script out of sync with source tweak.js")
 
-    # 3. Validate NSPredicate syntax & safety
-    preds = eval_predicate_constants(js_text)
-    for name, pred in preds.items():
-        check_balanced(pred, name, errors)
-        # Every SELF.<key> must only appear inside a guarded OR clause after CAST(SELF, "NSString")
-        if "CAST(SELF, \"NSString\") BEGINSWITH" not in pred:
-            errors.append(f"{name}: missing CAST(SELF, \"NSString\") class guard")
-
-    # 4. Cross-check every class, selector, encoding, and mutability against objc_metadata.json
+    # 2. Per-tweak static checks (JS syntax, prefs alignment, no duplicate targets, predicates)
     meta_checked = 0
-    if args.metadata:
-        meta = json.loads(Path(args.metadata).read_text(encoding="utf-8"))
-        by_name = {c["name"]: c for c in meta["classes"]}
-        by_addr = {c["address"]: c for c in meta["classes"]}
+    for pid, info in source_tweaks.items():
+        name = info["dir"]
+        pkg_json = info["pkg"]
+        js_text = info["js"]
 
-        def find_method(class_spec, sel):
-            is_meta = class_spec.startswith("+")
-            cname = class_spec[1:] if class_spec[:1] in "+-" else class_spec
-            c = by_name.get(cname)
-            if not c:
-                return None, f"class {cname} not found in metadata"
-            seen = set()
-            cur = c
-            while cur and cur["name"] not in seen:
-                seen.add(cur["name"])
-                mlist = cur["class_methods"] if is_meta else cur["methods"]
-                for m in mlist:
-                    if m["selector"] == sel:
-                        return m["encoding"], None
-                cur = by_addr.get(cur.get("super_address"))
-            return None, f"selector {sel} not found on {class_spec}"
+        check_js_delimiters(js_text, f"{name}/tweak.js", errors)
 
-        for cname, sel, val_str in always_entries:
-            enc, err = find_method(cname, sel)
-            if err:
-                errors.append(f"always: {err}")
-                continue
-            tokens = parse_objc_type_tokens(enc)
-            ret = tokens[0].lstrip("rnNoORV") if tokens else ""
-            allowed = ALWAYS_ONE_RETS if val_str == "1" else ALWAYS_ZERO_RETS
-            if not ret or ret[0] not in allowed:
-                errors.append(
-                    f"always({cname}, {sel}, {val_str}): return type '{enc}' incompatible with jinsb fixed_make"
-                )
-            meta_checked += 1
+        always_entries, filter_entries, hook_entries, pref_keys = extract_tweak_hooks(js_text)
+        declared_prefs = {r["key"] for r in pkg_json.get("prefs", []) if r.get("kind") != "note"}
+        missing_prefs = pref_keys - declared_prefs
+        if missing_prefs:
+            errors.append(f"{name}: tweak.js reads undeclared prefs: {sorted(missing_prefs)}")
 
-        for cname, sel, arg_idx_str, pred_name in filter_entries:
-            enc, err = find_method(cname, sel)
-            if err:
-                errors.append(f"filter: {err}")
-                continue
-            tokens = parse_objc_type_tokens(enc)
-            idx = int(arg_idx_str)
-            # tokens = [ret, self, _cmd, arg0, arg1, ...]
-            if 3 + idx >= len(tokens):
-                errors.append(f"filter({cname}, {sel}, {idx}): arg index out of range for '{enc}'")
-                continue
-            arg_tok = tokens[3 + idx].lstrip("rnNoORV")
-            if arg_tok != "@":
-                errors.append(f"filter({cname}, {sel}, {idx}): arg type '{arg_tok}' is not object '@'")
-            # Check property mutability if setter
-            if sel.startswith("set") and sel.endswith(":") and sel.count(":") == 1:
-                prop = sel[3].lower() + sel[4:-1]
-                for iv in by_name[cname].get("ivars", []):
-                    if iv.get("name", "").lstrip("_") == prop and "NSMutableArray" in iv.get("type", ""):
-                        errors.append(f"filter({cname}, {sel}): target ivar is NSMutableArray!")
-            meta_checked += 1
+        seen_targets = {}
+        for kind, cname, sel in (
+            [("always", c, s) for c, s, _ in always_entries]
+            + [("filter", c, s) for c, s, _, _ in filter_entries]
+            + [("hook", c, s) for c, s in hook_entries]
+        ):
+            key = (cname, sel)
+            if key in seen_targets:
+                errors.append(f"{name}: duplicate target {cname} {sel} ({seen_targets[key]} and {kind})")
+            seen_targets[key] = kind
 
-        for cname, sel in hook_entries:
-            enc, err = find_method(cname, sel)
-            if err:
-                errors.append(f"hook: {err}")
-            else:
-                meta_checked += 1
+        # Verify jinsb 2.0 Script.m bug avoidance: never use filter("+Class", ...)
+        for cname, sel, _, _ in filter_entries:
+            if cname.startswith("+"):
+                errors.append(f"{name}: filter() cannot target class method {cname} {sel} in jinsb 2.0")
 
-    print(
-        f"Summary: always={len(always_entries)}, filter={len(filter_entries)}, "
-        f"hook={len(hook_entries)}, prefs={len(declared_prefs)}, meta_checked={meta_checked}"
-    )
+        if pid == "com.ephs.xhsnoads":
+            preds = eval_xhs_predicate_constants(js_text)
+            for pname, pred in preds.items():
+                check_balanced(pred, f"{name}/{pname}", errors)
+                if 'CAST(SELF, "NSString") BEGINSWITH' not in pred:
+                    errors.append(f"{name}/{pname}: missing CAST(SELF, \"NSString\") class guard")
+
+            if args.metadata:
+                meta = json.loads(Path(args.metadata).read_text(encoding="utf-8"))
+                by_name = {c["name"]: c for c in meta["classes"]}
+                by_addr = {c["address"]: c for c in meta["classes"]}
+
+                def find_method(class_spec, sel):
+                    is_meta = class_spec.startswith("+")
+                    cname = class_spec[1:] if class_spec[:1] in "+-" else class_spec
+                    c = by_name.get(cname)
+                    if not c:
+                        return None, f"class {cname} not found in metadata"
+                    seen = set()
+                    cur = c
+                    while cur and cur["name"] not in seen:
+                        seen.add(cur["name"])
+                        mlist = cur["class_methods"] if is_meta else cur["methods"]
+                        for m in mlist:
+                            if m["selector"] == sel:
+                                return m["encoding"], None
+                        cur = by_addr.get(cur.get("super_address"))
+                    return None, f"selector {sel} not found on {class_spec}"
+
+                for cname, sel, val_str in always_entries:
+                    enc, err = find_method(cname, sel)
+                    if err:
+                        errors.append(f"{name} always: {err}")
+                        continue
+                    tokens = parse_objc_type_tokens(enc)
+                    ret = tokens[0].lstrip("rnNoORV") if tokens else ""
+                    allowed = ALWAYS_ONE_RETS if val_str == "1" else ALWAYS_ZERO_RETS
+                    if not ret or ret[0] not in allowed:
+                        errors.append(
+                            f"{name} always({cname}, {sel}, {val_str}): return type '{enc}' incompatible"
+                        )
+                    meta_checked += 1
+
+                for cname, sel, arg_idx_str, _ in filter_entries:
+                    enc, err = find_method(cname, sel)
+                    if err:
+                        errors.append(f"{name} filter: {err}")
+                        continue
+                    tokens = parse_objc_type_tokens(enc)
+                    idx = int(arg_idx_str)
+                    if 3 + idx >= len(tokens):
+                        errors.append(f"{name} filter({cname}, {sel}, {idx}): arg out of range for '{enc}'")
+                        continue
+                    arg_tok = tokens[3 + idx].lstrip("rnNoORV")
+                    if arg_tok != "@":
+                        errors.append(f"{name} filter({cname}, {sel}, {idx}): arg '{arg_tok}' != '@'")
+                    if sel.startswith("set") and sel.endswith(":") and sel.count(":") == 1:
+                        prop = sel[3].lower() + sel[4:-1]
+                        for iv in by_name[cname].get("ivars", []):
+                            if iv.get("name", "").lstrip("_") == prop and "NSMutableArray" in iv.get("type", ""):
+                                errors.append(f"{name} filter({cname}, {sel}): target ivar is NSMutableArray!")
+                    meta_checked += 1
+
+                for cname, sel in hook_entries:
+                    enc, err = find_method(cname, sel)
+                    if err:
+                        errors.append(f"{name} hook: {err}")
+                    else:
+                        meta_checked += 1
+
+        print(
+            f"[{name}] id={pid} app={pkg_json.get('app')} ver={pkg_json.get('version')}: "
+            f"always={len(always_entries)}, filter={len(filter_entries)}, "
+            f"hook={len(hook_entries)}, prefs={len(declared_prefs)}"
+        )
+
+    print(f"Total packages={len(source_tweaks)}, XHS metadata checked={meta_checked}")
     if errors:
         print("FAILED:")
         for e in errors:

@@ -1,7 +1,19 @@
 {
- "name": "XHS NoAds Source",
- "description": "面向 jinsb 2.0 的小红书去广告插件源（com.xingin.discover）。",
+ "name": "XHS & Weibo NoAds Source",
+ "description": "面向 jinsb 2.0 的小红书（com.xingin.discover）与微博（com.sina.weibo）去广告与界面净化插件源。",
  "packages": [
+  {
+   "id": "com.ephs.wbnoads",
+   "name": "微博去广告增强",
+   "version": "1.0.0",
+   "author": "EPHS",
+   "description": "去除微博开屏/信息流/评论区广告，隐藏底部视频与超话标签、屏蔽首页超话入口与推荐卡，并支持默认进入「最新微博」分组，各项支持独立开关。",
+   "section": "Apps",
+   "app": "com.sina.weibo",
+   "file": "packages/com.ephs.wbnoads-1.0.0.json",
+   "sha256": "bd8fcd1f926b369d094855009c5a029eda74ef80c0a82cbc52e7e41cf1b46c0c",
+   "icon": "icons/com.ephs.wbnoads.png"
+  },
   {
    "id": "com.ephs.xhsnoads",
    "name": "小红书去广告",

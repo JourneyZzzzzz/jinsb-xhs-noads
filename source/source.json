@@ -1,5 +1,5 @@
 {
-  "name": "XHS NoAds Source",
-  "description": "面向 jinsb 2.0 的小红书去广告插件源（com.xingin.discover）。",
+  "name": "XHS & Weibo NoAds Source",
+  "description": "面向 jinsb 2.0 的小红书（com.xingin.discover）与微博（com.sina.weibo）去广告与界面净化插件源。",
   "icon": "icon.png"
 }
