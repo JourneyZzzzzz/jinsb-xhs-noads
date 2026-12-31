@@ -1,0 +1,18 @@
+{
+  "id": "com.ephs.xhsnoads",
+  "name": "小红书去广告",
+  "version": "1.0.0",
+  "author": "EPHS",
+  "section": "Apps",
+  "app": "com.xingin.discover",
+  "description": "屏蔽小红书开屏广告、首页/发现信息流广告、视频流与中插广告、搜索结果广告及评论区广告，各项支持独立开关。",
+  "prefs": [
+    { "key": "splash", "title": "去除开屏广告（含热启动）", "kind": "switch", "default": true },
+    { "key": "homefeed", "title": "去除首页与发现信息流广告", "kind": "switch", "default": true },
+    { "key": "videofeed", "title": "去除视频流与视频中插广告", "kind": "switch", "default": true },
+    { "key": "search", "title": "去除搜索结果与推荐广告", "kind": "switch", "default": true },
+    { "key": "comment", "title": "去除笔记详情与评论区广告", "kind": "switch", "default": true },
+    { "key": "probe", "title": "输出诊断日志（版本适配排查用）", "kind": "switch", "default": false },
+    { "kind": "note", "title": "修改开关后立即生效；已在当前页面加载出的旧广告卡片需下拉刷新或切换页面。若小红书新版改名导致部分广告漏网，打开诊断日志并在 jinsb 的 Log 页查看命中情况。" }
+  ]
+}
