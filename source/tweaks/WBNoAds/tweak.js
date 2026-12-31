@@ -1,16 +1,13 @@
 // 微博去广告增强 (WBNoAds) - jinsb 2.0 App 插件 ("app": "com.sina.weibo")
 //
-// v1.0.5 紧急修复（解决 v1.0.4 启动直接卡死）：
-//   1. 根除重入死锁与主线程阻塞：
-//      - 移除 WBNavLotteryButton / WBReadRedPacketView / WBVideoLuckyMoneyButton 的 didMoveToWindow 与 layoutSubviews JS Hook，
-//        以及 WBHomeViewController -viewWillAppear: 和 WBTabBarController -commitItemChanges 同步 Hook（这些 Hook 在同步修改 UI 时会重入触发其他 Hook 导致 jinsb 线程死锁）。
-//      - 彻底移除探针中会遍历数千视图的 views("UIView") / views("UIButton") 全量扫描。
-//   2. 修复代理句柄比较错误导致的无限重复刷新：
-//      - jinsb 每次跨桥返回的对象代理 __h 不同，v1.0.4 用 __h === 比较导致 syncNativeTabBar / syncHomeNavBar 每次都判定不一致并反复调用 setViewControllers: 与 setRightBarButtonItems:。
-//      - 改用 ObjC 原生 isEqual: 与稳定类名键（tabKey）比较与缓存，确保底栏与导航栏只更新一次，且切换 Tab 图标快照按类名稳定恢复。
-//   3. 清理 2026 实机不存在的 3 个视频缓存/插件方法，保留已命中的 6 个视频贴片拦截与轻量级视频页探针（每次仅 <4 次 RPC）。
+// v1.0.6 根治「打开直接卡死」（由 1.0.5 探针实锤）：
+//   - 1.0.5 探针直接抓到卡住时顶层窗口为全屏开屏控制器 WBAdSdkNewRootViewController（持有 flashAdView）。
+//   - 此前对 WBAdSdkFlashAdView 的 initWithWindow:context: / showAd / reloadUIElementByAdInfo: 使用 always(..., 0)
+//     强行打断了开屏广告生命周期，导致开屏回调永不触发、WBAdSdkNewRootViewController 的透明全屏 UIWindow 一直压在微博上方吃掉所有触摸。
+//   - 现彻底移除 WBAdSdkFlashAdView 的 3 个 always 强拦，改在实机核验的 -splashAdDidShow / -didMoveToSuperview 触发后
+//     调用微博原生 -skipButtonPress: 正常关闭开屏并销毁开屏窗口，附带 WBAdSdkNewRootViewController 滞留窗口兜底隐藏，绝不再挡触摸。
 
-const VERSION = "1.0.5";
+const VERSION = "1.0.6";
 let logBudget = 260;
 const say = msg => {
   if (logBudget > 0) {
@@ -70,9 +67,6 @@ function sameObj(a, b) {
 // ============================================================================
 const ALWAYS_GROUPS = {
   splash: [
-    ["WBAdSdkFlashAdView", "initWithWindow:context:", 0],
-    ["WBAdSdkFlashAdView", "showAd", 0],
-    ["WBAdSdkFlashAdView", "reloadUIElementByAdInfo:", 0],
     ["WBReadRedPacketView", "initWithFrame:completeCount:", 0],
     ["WBNavLotteryButton", "initWithFrame:", 0],
     ["WBVideoLuckyMoneyButton", "initWithFrame:", 0],
@@ -182,19 +176,63 @@ function installHook(classSpec, sel, fn) {
 }
 
 // ============================================================================
-// 3. 开屏广告兜底与悬浮红包视图清理（不 Hook layoutSubviews/didMoveToWindow，避免重入死锁）
+// 3. 开屏广告安全跳过（调用原生 skipButtonPress: 销毁 WBAdSdkNewRootViewController 窗口，绝不留透明挡层）
 // ============================================================================
+function dismissSplashAd(reason) {
+  if (!pref("splash")) return;
+  try {
+    const flashViews = views("WBAdSdkFlashAdView") || [];
+    for (const fv of flashViews) {
+      if (!fv || !fv.__h) continue;
+      if (fv.respondsToSelector_("skipButtonPress:")) {
+        fv.skipButtonPress_(null);
+        debugLog(`skipped WBAdSdkFlashAdView (${reason})`);
+      } else if (fv.respondsToSelector_("closeAd:")) {
+        fv.closeAd_(2);
+        debugLog(`closed WBAdSdkFlashAdView (${reason})`);
+      }
+    }
+    after(0.25, () => {
+      try {
+        if (!pref("splash")) return;
+        const UIApp = cls("UIApplication");
+        if (!UIApp) return;
+        const wins = safeCall(UIApp.sharedApplication(), "windows") || [];
+        for (const w of wins) {
+          if (!w || !w.__h || safeCall(w, "isHidden")) continue;
+          const rvc = safeCall(w, "rootViewController");
+          if (!rvc || !rvc.__h) continue;
+          if (safeClassName(rvc) === "WBAdSdkNewRootViewController") {
+            const fv = safeCall(rvc, "flashAdView");
+            if (fv && fv.__h && fv.respondsToSelector_("skipButtonPress:")) {
+              fv.skipButtonPress_(null);
+            }
+            after(0.15, () => {
+              try {
+                if (!safeCall(w, "isHidden")) {
+                  w.setHidden_(true);
+                  w.setUserInteractionEnabled_(false);
+                  debugLog(`force-hid stuck WBAdSdkNewRootViewController window (${reason})`);
+                }
+              } catch (e) {}
+            });
+          }
+        }
+      } catch (e) {}
+    });
+  } catch (e) {}
+}
+
+installHook("WBAdSdkFlashAdView", "splashAdDidShow", (self, orig) => {
+  orig();
+  if (!pref("splash")) return;
+  after(0.02, () => dismissSplashAd("splashAdDidShow"));
+});
+
 installHook("WBAdSdkFlashAdView", "didMoveToSuperview", (self, orig) => {
   orig();
   if (!pref("splash")) return;
-  try {
-    if (self.superview()) {
-      self.setHidden_(true);
-      if (self.respondsToSelector_("skipButtonPress:")) self.skipButtonPress_(null);
-      else if (self.respondsToSelector_("closeAd:")) self.closeAd_(2);
-      debugLog("closed WBAdSdkFlashAdView on didMoveToSuperview");
-    }
-  } catch (e) {}
+  after(0.05, () => dismissSplashAd("didMoveToSuperview"));
 });
 
 function hideFloatingView(v, hide) {
@@ -872,6 +910,7 @@ applyPrefs();
 onPrefs(applyPrefs);
 
 after(0.8, () => {
+  dismissSplashAd("init1");
   syncNativeTabBar("init1");
   syncHomeNavBar(null, "init1");
   sweepFloatingAds();
@@ -879,6 +918,7 @@ after(0.8, () => {
 });
 
 after(3.0, () => {
+  dismissSplashAd("init2");
   syncNativeTabBar("init2");
   syncHomeNavBar(null, "init2");
   sweepFloatingAds();
