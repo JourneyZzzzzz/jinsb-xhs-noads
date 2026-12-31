@@ -10,7 +10,7 @@
 //     因返回不可变 NSArray，仅用于接收 NSArray 的方法，绝不用于 NSMutableArray setter。
 //   - hook() 仅在主线程触发 JS 回调（后台线程自动直通原方法），此处仅用于补充拦截自定义 description 的模型。
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 let logBudget = 200;
 const say = msg => {
   if (logBudget > 0) {
@@ -67,12 +67,12 @@ const ALWAYS_GROUPS = {
     ["XYIndepHomeFeedDataSource", "handleSplashAdUserAction:", 0],
     ["XYIndepHomeFeedDataSource", "secondPosiAdInfo", 0],
     ["XYIndepHomeFeedDataSource", "setSecondPosiAdInfo:", 0],
+    ["XYEXHomeFeedViewController", "handleSplashAdLinkedNoteInfo:", 0],
   ],
 
   // 视频流中插广告开关与缓存
   videofeed: [
     ["+XYVFExpManager", "vfMidRollAdEnable", 0],
-    ["+XYVFExpManager", "vdMidRollAdEnable", 0],
     ["+XYVFExpManager", "adsMidRollPreAdNewVersionEnable", 0],
     ["XYVFVideoContentModel", "midRollCache", 0],
     ["XYVFVideoContentModel", "queryMidRollCache", 0],
@@ -292,12 +292,123 @@ if (hasMethod("XYIndepHomeFeedDataSource", "appendModels:")) {
 }
 
 // ============================================================================
-// 5. 开关同步与运行状态报告
+// 5. 诊断模式实时列表探针（仅开启 probe 时运行，平时零开销）
+//    jinsb 的 filter() 在目标进程内静默执行，不会输出日志。
+//    此处在屏幕刷新或定时采样时打印当前 UICollectionView 的真实数据源与模型类型，
+//    用以确认过滤是否命中以及 XYEXExploreNote.description() 的真实格式。
+// ============================================================================
+let probeScans = 0;
+let lastSummary = "";
+
+function summarizeItems(tag, items) {
+  if (!Array.isArray(items) || !items.length) return;
+  const counts = {};
+  let adCount = 0;
+  let sampleDesc = "";
+  for (const item of items) {
+    if (!item || typeof item !== "object" || !item.__h) continue;
+    let cname = "unknown";
+    try { cname = String(item.class()); } catch (e) {}
+    const ad = isHomeFeedAdItem(item);
+    if (ad) adCount++;
+    const key = cname + (ad ? "[AD]" : "");
+    counts[key] = (counts[key] || 0) + 1;
+    if (!sampleDesc && cname === "XYEXExploreNote") {
+      try { sampleDesc = String(item.description()).slice(0, 64).replace(/\s+/g, " "); } catch (e) {}
+    }
+  }
+  const line = `${tag}: total=${items.length} adsLeft=${adCount} types=${JSON.stringify(counts)}`;
+  if (line !== lastSummary) {
+    lastSummary = line;
+    debugLog(line);
+    if (sampleDesc) debugLog(`XYEXExploreNote.description="${sampleDesc}"`);
+  }
+}
+
+function scanVisibleLists(reason) {
+  if (!pref("probe")) return;
+  try {
+    const lists = views("UICollectionView") || [];
+    const seenDS = [];
+    for (const cv of lists) {
+      try {
+        const ds = cv.dataSource();
+        const del = cv.delegate();
+        const dsName = ds && ds.__h ? String(ds.class()) : "none";
+        const delName = del && del.__h ? String(del.class()) : "none";
+        if (!seenDS.includes(dsName)) {
+          seenDS.push(dsName);
+          debugLog(`probe(${reason}) CV ds=${dsName} del=${delName}`);
+        }
+        if (ds && ds.__h) {
+          if (ds.respondsToSelector_("models")) summarizeItems(`${dsName}.models`, ds.models());
+          else if (ds.respondsToSelector_("notes")) summarizeItems(`${dsName}.notes`, ds.notes());
+          else if (ds.respondsToSelector_("items")) summarizeItems(`${dsName}.items`, ds.items());
+          else if (ds.respondsToSelector_("dataSource")) {
+            const inner = ds.dataSource();
+            if (inner && inner.__h) {
+              const inName = String(inner.class());
+              if (inner.respondsToSelector_("models")) summarizeItems(`${inName}.models`, inner.models());
+              else if (inner.respondsToSelector_("notes")) summarizeItems(`${inName}.notes`, inner.notes());
+            }
+          }
+        }
+        // 沿响应链查找所属 ViewController 的 dataSource / viewModel
+        const VC = cls("UIViewController");
+        for (let r = cv.nextResponder(), hops = 0; r && r.__h && hops < 8; r = r.nextResponder(), hops++) {
+          if (VC && r.isKindOfClass_(VC)) {
+            const vcName = String(r.class());
+            if (r.respondsToSelector_("dataSource")) {
+              const vds = r.dataSource();
+              if (vds && vds.__h) {
+                const vdsName = String(vds.class());
+                if (vds.respondsToSelector_("models")) summarizeItems(`${vcName}->${vdsName}.models`, vds.models());
+                else if (vds.respondsToSelector_("notes")) summarizeItems(`${vcName}->${vdsName}.notes`, vds.notes());
+              }
+            }
+            break;
+          }
+        }
+      } catch (e) {}
+    }
+    if (!seenDS.length) debugLog(`probe(${reason}): no UICollectionView on screen`);
+  } catch (e) {
+    debugLog(`probe(${reason}) err: ${e}`);
+  }
+}
+
+for (const comp of ["XYEXHomeFeedCollectionComponent", "XYEXExploreFeedCollectionComponent"]) {
+  if (hasMethod(comp, "didRefreshedCollectionViewData")) {
+    if (hook(comp, "didRefreshedCollectionViewData", (self, orig) => {
+      orig();
+      if (pref("probe")) after(0.5, () => scanVisibleLists(`${comp}.refresh`));
+    })) {
+      stats.hookOk++;
+    }
+  }
+}
+
+after(3, () => scanVisibleLists("init"));
+const stopProbeTimer = every(12, () => {
+  if (!pref("probe")) return;
+  if (++probeScans > 5) {
+    stopProbeTimer();
+    return;
+  }
+  scanVisibleLists(`tick${probeScans}`);
+});
+
+// ============================================================================
+// 6. 开关同步与运行状态报告
 // ============================================================================
 function applyPrefs() {
   for (const key in switches) {
     const on = !!pref(key);
     for (const turn of switches[key]) turn(on);
+  }
+  if (pref("probe")) {
+    probeScans = 0;
+    lastSummary = "";
   }
   debugLog(
     `prefs synced: splash=${!!pref("splash")} homefeed=${!!pref("homefeed")} ` +
