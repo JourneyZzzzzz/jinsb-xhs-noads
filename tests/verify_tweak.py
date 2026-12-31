@@ -400,6 +400,20 @@ def main():
             check_balanced(wb_pred, f"{name}/WBS3_FEED_KEEP", errors)
             if 'CAST(SELF, "NSString") BEGINSWITH' not in wb_pred:
                 errors.append(f"{name}/WBS3_FEED_KEEP: missing CAST class guard")
+            nav_left = (
+                f'(NOT ({wb_is_var("SELF", "UIBarButtonItem")}) OR ('
+                f'(SELF.accessibilityLabel == nil OR SELF.accessibilityLabel != "超话") AND '
+                f'(SELF.customView == nil OR NOT ({wb_is_var("SELF.customView", "WBSuperTopic")}))))'
+            )
+            nav_right = (
+                f'(NOT ({wb_is_var("SELF", "UIBarButtonItem")}) OR ('
+                f'(SELF.accessibilityLabel == nil OR (NOT (SELF.accessibilityLabel CONTAINS "红包") AND NOT (SELF.accessibilityLabel CONTAINS "抽奖"))) AND '
+                f'(SELF.customView == nil OR (NOT ({wb_is_var("SELF.customView", "WBNavLotteryButton")}) AND '
+                f'NOT ({wb_is_var("SELF.customView", "WBReadRedPacketView")}) AND '
+                f'NOT ({wb_is_var("SELF.customView", "WBVideoLuckyMoneyButton")})))))'
+            )
+            check_balanced(nav_left, f"{name}/NAV_LEFT_KEEP", errors)
+            check_balanced(nav_right, f"{name}/NAV_RIGHT_KEEP", errors)
 
         if pid == "com.ephs.xhsnoads":
             preds = eval_xhs_predicate_constants(js_text)

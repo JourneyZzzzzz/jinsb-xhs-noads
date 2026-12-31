@@ -1,20 +1,20 @@
 {
   "id": "com.ephs.wbnoads",
   "name": "微博去广告增强",
-  "version": "1.0.6",
+  "version": "2.0.0",
   "author": "EPHS",
   "section": "Apps",
   "app": "com.sina.weibo",
-  "description": "去除微博开屏/信息流/视频/评论区广告及右上角红包挂件，隐藏底部视频标签与首页左上角超话入口，并支持默认进入「最新微博」分组，各项支持独立开关。",
+  "description": "微博框架层去广告净化（v2.0.0）：UINavigationItem 原生零闪现去超话与右上角红包、开屏窗口 0ms 秒隐、WBS3 全线程信息流去广告、无损视频贴片拦截、去除视频 Tab、默认最新微博。",
   "prefs": [
     { "key": "splash", "title": "去除开屏广告与右上角红包/抽奖", "kind": "switch", "default": true },
     { "key": "feedads", "title": "去除信息流与发现页广告", "kind": "switch", "default": true },
-    { "key": "videoads", "title": "去除视频贴片与视频信息流广告", "kind": "switch", "default": true },
+    { "key": "videoads", "title": "去除视频贴片广告", "kind": "switch", "default": true },
     { "key": "commentads", "title": "去除评论区广告", "kind": "switch", "default": true },
     { "key": "hideVideoTab", "title": "去除底部 Tab 栏「视频」", "kind": "switch", "default": true },
     { "key": "hideSuperTopic", "title": "去除「超话」入口与推荐卡", "kind": "switch", "default": true },
     { "key": "defaultLatest", "title": "默认进入「最新微博」分组", "kind": "switch", "default": true },
-    { "key": "probe", "title": "输出诊断日志（版本适配排查用）", "kind": "switch", "default": false },
-    { "kind": "note", "title": "修改开关后立即生效；已在当前页面加载出的旧广告需下拉刷新。若视频流或页面中仍有漏网广告，请打开诊断日志、点进视频划两下，把 jinsb Log 页末尾 WBNoAds 1.0.4 的日志发我即可补齐。" }
+    { "key": "probe", "title": "输出一次性诊断日志（不轮询、不影响滑动）", "kind": "switch", "default": false },
+    { "kind": "note", "title": "v2.0.0 已改为 UIKit 与数据层原生过滤，无后台轮询。若需排查漏网项，打开诊断日志重启微博并点开一条视频即可输出一次性结构日志。" }
   ]
 }
