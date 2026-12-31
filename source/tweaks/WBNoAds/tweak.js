@@ -19,7 +19,7 @@
 //   5. 底部「视频」Tab：优先走 iOS 18+/27 原生 UITab.setHidden:（不改 viewControllers 索引，不破坏任何图标），
 //      若当前微博未使用 UITab 则回退至受控 setViewControllers: 并记录 TabBar 诊断信息。
 
-const VERSION = "2.0.4";
+const VERSION = "2.0.5";
 let logBudget = 240;
 const say = msg => {
   if (logBudget > 0) {
@@ -176,13 +176,6 @@ const FILTER_GROUPS = {
     ["WBS3DataSource", "asyncLayout:fronzedDatas:operation:otherDataSrouce:", 1, WBS3_FEED_KEEP],
     ["WBS3DataSource", "syncLayout:fronzedDatas:operation:otherDataSrouce:", 1, WBS3_FEED_KEEP],
     ["WBS3DataSource", "setupWithConfig:datas:", 1, WBS3_FEED_KEEP],
-    ["WBS3DataProvider", "onDataFilter:allowCategorys:providerModel:providerModule:source:", 0, WBS3_FEED_KEEP],
-    ["WBS3DataProvider", "onDataChange:toStreamModel:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
-    ["WBS3DataProvider", "onDataChange:toListController:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
-    ["WBS3DataProvider", "onDataChangeNew:toListController:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
-    ["WBSquareStreamDataProvider", "onDataChange:toStreamModel:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
-    ["WBMyTabDataProvider", "handelData:streamData:source:type:", 0, WBS3_FEED_KEEP],
-    ["WBMyTabDataProvider", "onDataChange:toListController:WithModule:source:andType:", 0, WBS3_FEED_KEEP],
   ],
   hideSuperTopic: [
     ["UINavigationItem", "setLeftBarButtonItems:", 0, NAV_LEFT_KEEP],
@@ -732,32 +725,19 @@ function probeVisibleWBS3Lists(tag) {
                 const adS = safeCall(st, "adState");
                 const isa = safeCall(st, "isAd");
                 const stn = safeCall(st, "statusTypeName");
-                const pr = safeCall(st, "promotion");
-                if (isa || Number(adS) > 0 || stn || pr) {
+                if (isa || Number(adS) > 0 || (typeof stn === "string" && stn.length > 0)) {
                   adHits++;
                   if (adHits <= 3) {
-                    let predKeep = "?";
-                    try {
-                      const P = cls("NSPredicate");
-                      if (P) {
-                        const prd = P.predicateWithFormat_(WBS3_FEED_KEEP);
-                        predKeep = String(!!prd.evaluateWithObject_(g));
-                      }
-                    } catch (e) {
-                      predKeep = `err:${e}`;
-                    }
-                    const stDesc = String(safeCall(st, "description") || "").slice(0, 28).replace(/\s+/g, " ");
-                    debugLog(`${tag} WBS3[${wbs3Idx}] AD g[${gi}].s[${si}] adS=${adS} isAd=${isa} t=${stn} predKeep=${predKeep} stDesc="${stDesc}"`);
+                    debugLog(`${tag} WBS3[${wbs3Idx}] AD g[${gi}].s[${si}] adS=${adS} isAd=${isa} t=${stn}`);
                   }
                 }
-              } else if (detailPrinted < 6 && (tag === "square" || tag === "mine")) {
-                // 对发现/热搜与「我」的非 WBStatus 卡片，只读取顶层短标识，绝不整拷贝大字典
+              } else if (detailPrinted < 10 && (tag === "square" || tag === "mine")) {
+                // 只读取原始短字符串/布尔字段，绝不触发 NSDictionary 递归拷贝（防止 RangeError）
                 const vdName = safeClassName(vd);
                 const ctn = safeCall(vd, "cardTypeName") || safeCall(vd, "title") || safeCall(vd, "desc") || "";
                 const ct = safeCall(vd, "cardType") || safeCall(m, "category") || safeCall(m, "type") || "";
-                const extra = safeCall(vd, "adInfo") || safeCall(vd, "promotion") || safeCall(vd, "isAd") || "";
                 detailPrinted++;
-                debugLog(`${tag} WBS3[${wbs3Idx}] g[${gi}].s[${si}] m=${safeClassName(m)} vd=${vdName} iid=${String(iid).slice(0, 28)} ct=${ct} t=${String(ctn).slice(0, 24)} ex=${!!extra}`);
+                debugLog(`${tag} WBS3[${wbs3Idx}] g[${gi}].s[${si}] m=${safeClassName(m)} vd=${vdName} iid=${String(iid).slice(0, 32)} ct=${ct} t=${String(ctn).slice(0, 24)}`);
               }
             }
           }
@@ -770,7 +750,7 @@ function probeVisibleWBS3Lists(tag) {
             const vd = safeCall(card, "viewData");
             const st = safeCall(vd, "status") || safeCall(vd, "timelineItem");
             const tagTxt = st && st.__h
-              ? `adS=${safeCall(st, "adState")},isAd=${safeCall(st, "isAd")},t=${safeCall(st, "statusTypeName")},pr=${!!safeCall(st, "promotion")}`
+              ? `adS=${safeCall(st, "adState")},isAd=${safeCall(st, "isAd")},t=${safeCall(st, "statusTypeName")}`
               : `noSt`;
             return `${safeClassName(cell)}/${safeClassName(card)}/${safeClassName(vd)}(${tagTxt})`;
           });
