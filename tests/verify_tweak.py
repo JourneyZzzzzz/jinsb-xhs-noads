@@ -392,9 +392,10 @@ def main():
             def wb_vd(v):
                 vd = f'{v}.viewData'
                 vdg = f'({wb_is_var(vd, "WBS3FeedCardData")} OR {wb_is_var(vd, "WBS3PicCellCardData")} OR {wb_is_var(vd, "WBS3SpanCardViewData")})'
-                return f'{vd} != nil AND {vdg} AND ({wb_status(vd + ".status")})'
+                return f'{vd} != nil AND {vdg} AND (({wb_status(vd + ".status")}) OR ({wb_status(vd + ".timelineItem")}))'
             cg = f'(NOT ({wb_is_var("SELF", "WBSCellCardGroup")}) OR SUBQUERY(SELF.cards, $c, ({wb_is_var("$c", "WBS3FeedCard")} OR {wb_is_var("$c", "WBS3PicCellCard")} OR {wb_is_var("$c", "WBS3CellSpanCard")}) AND {wb_vd("$c")}).@count == 0)'
-            dg = f'(NOT ({wb_is_var("SELF", "WBS3CategoryDummyGroupModel")}) OR SUBQUERY(SELF.subItems, $m, {wb_is_var("$m", "WBS3CategoryCellModel")} AND {wb_vd("$m")}).@count == 0)'
+            any_gm = f'({wb_is_var("SELF", "WBS3CategoryDummyGroupModel")} OR {wb_is_var("SELF", "WBS3CategoryGroupModel")} OR {wb_is_var("SELF", "WBS3CategoryGridGroupModel")} OR {wb_is_var("SELF", "WBS3CategoryStreamGroupModel")})'
+            dg = f'(NOT ({any_gm}) OR SUBQUERY(SELF.subItems, $m, {wb_is_var("$m", "WBS3CategoryCellModel")} AND {wb_vd("$m")}).@count == 0)'
             dm = f'(NOT ({wb_is_var("SELF", "WBS3CategoryCellModel")}) OR NOT ({wb_vd("SELF")})) AND (NOT ({wb_is_var("SELF", "WBStatus")}) OR NOT ({wb_status("SELF")}))'
             wb_pred = " AND ".join([cg, dg, dm])
             check_balanced(wb_pred, f"{name}/WBS3_FEED_KEEP", errors)

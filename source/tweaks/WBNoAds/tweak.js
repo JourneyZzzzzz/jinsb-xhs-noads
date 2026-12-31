@@ -19,7 +19,7 @@
 //   5. 底部「视频」Tab：优先走 iOS 18+/27 原生 UITab.setHidden:（不改 viewControllers 索引，不破坏任何图标），
 //      若当前微博未使用 UITab 则回退至受控 setViewControllers: 并记录 TabBar 诊断信息。
 
-const VERSION = "2.0.1";
+const VERSION = "2.0.2";
 let logBudget = 240;
 const say = msg => {
   if (logBudget > 0) {
@@ -119,7 +119,11 @@ function buildViewDataAdClause(v) {
     `(${isVarClass(vd, "WBS3FeedCardData")} OR ` +
     `${isVarClass(vd, "WBS3PicCellCardData")} OR ` +
     `${isVarClass(vd, "WBS3SpanCardViewData")})`;
-  return `${vd} != nil AND ${vdGuard} AND (${buildStatusAdClause(`${vd}.status`)})`;
+  return (
+    `${vd} != nil AND ${vdGuard} AND (` +
+    `(${buildStatusAdClause(`${vd}.status`)}) OR ` +
+    `(${buildStatusAdClause(`${vd}.timelineItem`)}))`
+  );
 }
 
 const CARD_GROUP_KEEP =
@@ -127,15 +131,21 @@ const CARD_GROUP_KEEP =
   `(${isVarClass("$c", "WBS3FeedCard")} OR ${isVarClass("$c", "WBS3PicCellCard")} OR ${isVarClass("$c", "WBS3CellSpanCard")}) ` +
   `AND ${buildViewDataAdClause("$c")}).@count == 0)`;
 
-const DUMMY_GROUP_KEEP =
-  `(NOT (${isClass("WBS3CategoryDummyGroupModel")}) OR SUBQUERY(SELF.subItems, $m, ` +
+const ANY_GROUP_MODEL =
+  `(${isClass("WBS3CategoryDummyGroupModel")} OR ` +
+  `${isClass("WBS3CategoryGroupModel")} OR ` +
+  `${isClass("WBS3CategoryGridGroupModel")} OR ` +
+  `${isClass("WBS3CategoryStreamGroupModel")})`;
+
+const GROUP_MODEL_KEEP =
+  `(NOT (${ANY_GROUP_MODEL}) OR SUBQUERY(SELF.subItems, $m, ` +
   `${isVarClass("$m", "WBS3CategoryCellModel")} AND ${buildViewDataAdClause("$m")}).@count == 0)`;
 
 const DIRECT_MODEL_KEEP =
   `(NOT (${isClass("WBS3CategoryCellModel")}) OR NOT (${buildViewDataAdClause("SELF")})) AND ` +
   `(NOT (${isClass("WBStatus")}) OR NOT (${buildStatusAdClause("SELF")}))`;
 
-const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, DUMMY_GROUP_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
+const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, GROUP_MODEL_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
 
 // 2B. UIKit UINavigationItem 左侧去「超话」— 搜索返回首页 0ms 零闪现
 const NAV_LEFT_KEEP =
@@ -160,6 +170,13 @@ const FILTER_GROUPS = {
     ["WBS3DataSource", "asyncLayout:fronzedDatas:operation:otherDataSrouce:", 1, WBS3_FEED_KEEP],
     ["WBS3DataSource", "syncLayout:fronzedDatas:operation:otherDataSrouce:", 1, WBS3_FEED_KEEP],
     ["WBS3DataSource", "setupWithConfig:datas:", 1, WBS3_FEED_KEEP],
+    ["WBS3DataProvider", "onDataFilter:allowCategorys:providerModel:providerModule:source:", 0, WBS3_FEED_KEEP],
+    ["WBS3DataProvider", "onDataChange:toStreamModel:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
+    ["WBS3DataProvider", "onDataChange:toListController:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
+    ["WBS3DataProvider", "onDataChangeNew:toListController:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
+    ["WBSquareStreamDataProvider", "onDataChange:toStreamModel:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
+    ["WBMyTabDataProvider", "handelData:streamData:source:type:", 0, WBS3_FEED_KEEP],
+    ["WBMyTabDataProvider", "onDataChange:toListController:WithModule:source:andType:", 0, WBS3_FEED_KEEP],
   ],
   hideSuperTopic: [
     ["UINavigationItem", "setLeftBarButtonItems:", 0, NAV_LEFT_KEEP],
@@ -689,52 +706,45 @@ function probeVisibleWBS3Lists(tag) {
         }
         if (groups.length) {
           const g0 = groups[0];
-          const g0Desc = String(safeCall(g0, "description") || "").slice(0, 48).replace(/\s+/g, " ");
-          const g0Cards = safeCall(g0, "cards") || [];
           const g0Subs = safeCall(g0, "subItems") || [];
-          const g0Items = safeCall(g0, "items") || [];
-          debugLog(
-            `${tag} WBS3[${wbs3Idx}] g0=${safeClassName(g0)} desc="${g0Desc}" ` +
-            `cards=${g0Cards.length} subItems=${g0Subs.length} items=${g0Items.length}`
-          );
-          if (g0Cards.length) {
-            const c0 = g0Cards[0];
-            const vd0 = safeCall(c0, "viewData");
-            const im0 = safeCall(c0, "itemModel");
-            const st0 = safeCall(vd0, "status") || safeCall(vd0, "timelineItem");
-            debugLog(
-              `${tag} WBS3[${wbs3Idx}] g0.c0=${safeClassName(c0)} vd=${safeClassName(vd0)} ` +
-              `im=${safeClassName(im0)} st=${safeClassName(st0)}`
-            );
-          }
+          debugLog(`${tag} WBS3[${wbs3Idx}] g0=${safeClassName(g0)} subItems=${g0Subs.length} totalGroups=${groups.length}`);
           const seenTypes = new Set();
           let adHits = 0;
-          for (let gi = 0; gi < Math.min(groups.length, 25); gi++) {
+          let detailPrinted = 0;
+          for (let gi = 0; gi < Math.min(groups.length, 15); gi++) {
             const g = groups[gi];
-            const cs = safeCall(g, "cards") || [];
-            for (const c of cs) {
-              const vd = safeCall(c, "viewData");
+            const subs = safeCall(g, "subItems") || [];
+            for (let si = 0; si < Math.min(subs.length, 6); si++) {
+              const m = subs[si];
+              if (!m || !m.__h) continue;
+              const vd = safeCall(m, "viewData");
               const st = safeCall(vd, "status") || safeCall(vd, "timelineItem");
-              const sig = `${safeClassName(g)}>${safeClassName(c)}>${safeClassName(vd)}>${safeClassName(st)}`;
+              const iid = safeCall(m, "itemId") || "";
+              const sig = `${safeClassName(g)}>${safeClassName(m)}>${safeClassName(vd)}>${safeClassName(st)}`;
               if (!seenTypes.has(sig) && seenTypes.size < 8) seenTypes.add(sig);
               if (st && st.__h) {
                 const adS = safeCall(st, "adState");
                 const isa = safeCall(st, "isAd");
                 const stn = safeCall(st, "statusTypeName");
                 const pr = safeCall(st, "promotion");
-                const am = safeCall(st, "adMark");
-                if (isa || Number(adS) > 0 || stn || pr || am) {
+                if (isa || Number(adS) > 0 || stn || pr) {
                   adHits++;
                   if (adHits <= 4) {
-                    debugLog(
-                      `${tag} WBS3[${wbs3Idx}] AD g[${gi}] ${sig} adState=${adS} isAd=${isa} type=${stn} promo=${!!pr} mark=${String(am || "").slice(0, 24)}`
-                    );
+                    debugLog(`${tag} WBS3[${wbs3Idx}] AD g[${gi}].s[${si}] ${sig} iid=${iid} adS=${adS} isAd=${isa} t=${stn} pr=${!!pr}`);
                   }
                 }
+              } else if (detailPrinted < 5 && (tag === "square" || tag === "mine")) {
+                // 对发现/热搜与「我」的非 WBStatus 卡片，只读取顶层短标识，绝不整拷贝大字典
+                const vdName = safeClassName(vd);
+                const ctn = safeCall(vd, "cardTypeName") || safeCall(vd, "title") || safeCall(vd, "desc") || "";
+                const ct = safeCall(vd, "cardType") || safeCall(m, "category") || safeCall(m, "type") || "";
+                const extra = safeCall(vd, "adInfo") || safeCall(vd, "promotion") || safeCall(vd, "isAd") || "";
+                detailPrinted++;
+                debugLog(`${tag} WBS3[${wbs3Idx}] g[${gi}].s[${si}] m=${safeClassName(m)} vd=${vdName} iid=${String(iid).slice(0, 28)} ct=${ct} t=${String(ctn).slice(0, 24)} ex=${!!extra}`);
               }
             }
           }
-          debugLog(`${tag} WBS3[${wbs3Idx}] types=[${Array.from(seenTypes).join(" ; ")}] adHits=${adHits}`);
+          debugLog(`${tag} WBS3[${wbs3Idx}] subTypes=[${Array.from(seenTypes).join(" ; ")}] adHits=${adHits}`);
         }
         if (vis && lv.respondsToSelector_("visibleCells")) {
           const vcells = lv.visibleCells() || [];
