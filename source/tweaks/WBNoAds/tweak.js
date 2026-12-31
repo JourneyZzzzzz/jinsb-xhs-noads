@@ -1,27 +1,22 @@
 // 微博去广告增强 (WBNoAds) - jinsb 2.0 App 插件 ("app": "com.sina.weibo")
 //
-// v1.0.3（全部基于用户 iPhone iOS 27.0.1 实机 1.0.2 探针日志实装）：
-//   1. 开屏与悬浮挂件（splash）：
-//      - 实测 2026 签名：WBAdSdkFlashAdView(-initWithWindow:context:, -showAd, -reloadUIElementByAdInfo:, -didMoveToSuperview)
-//      - WBReadRedPacketView(-initWithFrame:completeCount:), WBNavLotteryButton(-initWithFrame:) + 实时清理右上角已创建的 WBNavLotteryButton
-//   2. 信息流全线程原生去广告（feedads）：
-//      - 实测广告字段：WBStatus(adState=1, isAd=true, statusTypeName="广告") vs 正常帖(adState=0, isAd=false, type=null)
-//      - 使用 jinsb 全线程原生 filter() 拦截 WBS3DataSource 实例方法（updateCardGroups: / setupWithConfig:datas: /
-//        asyncLayout:fronzedDatas:operation:otherDataSrouce: / syncLayout:fronzedDatas:operation:otherDataSrouce:），
-//        所有 keypath 逐层使用 CAST(..., "NSString") BEGINSWITH "<ClassName:" 守卫，全线程生效、零闪退、零卡顿。
-//   3. 去除底部 Tab 栏「视频」（hideVideoTab）：
-//      - 实测 iOS 27 液态玻璃下 WBTabBarOverlay 被系统隐藏，真正显示的是 TabBarRotateController 管理的原生 UITabBar
-//        （UIKit._UITabBarItemPlatterView）。直接过滤 TabBarRotateController.viewControllers 移除 WBVideoChannelViewController，
-//        并保留原列表以支持随时开关恢复，同时对 setSelectedIndex: 做越界保护。
-//   4. 去除「超话」（hideSuperTopic）：
-//      - 实测首页左上角「超话」为 WBHomeViewController.navigationItem.leftBarButtonItems 中 accessibilityLabel=="超话" 的 UIBarButtonItem，
-//        直接从 leftBarButtonItems 移除（同时兼容底栏与信息流超话推荐卡片）。
-//   5. 默认进入「最新微博」分组（defaultLatest）：
-//      - 实测顶栏 WBNew2HomeNavTitleView 中包含 WBNewHomeNavTitleButton[推荐] 与 WBNewHomeNavTitleButton[最新微博]，
-//        进入首页未选中「最新微博」时触发原生点击事件（每会话一次，不锁死手动切换）。
+// v1.0.4 更新（针对 v1.0.3 真机反馈修复）：
+//   1. 修复「消息 Tab 丢图标」：
+//      - 移除视频 Tab 后「消息」从索引 3 移至索引 2，WBTabBarController.setViewControllers:animated: 会重置槽位 2 的图标。
+//      - 现于 setViewControllers 前按 VC 句柄快照每个 tabBarItem 的 image / selectedImage / image4iOS7 / selectedImage4iOS7 / title，
+//        切换后（含 commitItemChanges 与延时兜底）自动无损恢复，确保 4 个 Tab 图标齐全。
+//   2. 修复「右上角红包还在」：
+//      - 除移除 WBHomeViewController.navigationItem.rightBarButtonItems 中的 WBNavLotteryButton 外，
+//        同时隐藏其 customView，并实时扫除/Hook WBNavLotteryButton、WBReadRedPacketView、WBVideoLuckyMoneyButton 的
+//        didMoveToWindow 与 layoutSubviews，防止微博重新显示或二次插入。
+//   3. 新增视频贴片与视频流广告拦截（videoads 独立开关）：
+//      - 接入经微博头文件核验的 WBVideoItem(-instreamAds)、WBVideoInstreamAdItem(-updateWithDictionary:)、
+//        WBVideoInstreamAdPluginView(-visibilityWithPlaybackState:presentationState:/-_updateCurrentAdController)、
+//        WBVideoInstreamAdController(-preRollItems/-midRollItems/-postRollItems)、WBVideoLuckyMoneyButton(-initWithFrame:)。
+//      - probe 模式新增视频页/视频流控制器与数据源自动探测（打开视频并划动时抓出 2026 版视频信息流真实类与广告字段）。
 
-const VERSION = "1.0.3";
-let logBudget = 300;
+const VERSION = "1.0.4";
+let logBudget = 320;
 const say = msg => {
   if (logBudget > 0) {
     logBudget--;
@@ -66,7 +61,7 @@ function safeClassName(obj) {
 }
 
 // ============================================================================
-// 1. 常量返回类 Hook (always) — 全线程生效、零开销（全部经 1.0.2 实机签名核验）
+// 1. 常量返回类 Hook (always) — 全线程生效、零开销
 // ============================================================================
 const ALWAYS_GROUPS = {
   splash: [
@@ -75,6 +70,18 @@ const ALWAYS_GROUPS = {
     ["WBAdSdkFlashAdView", "reloadUIElementByAdInfo:", 0],
     ["WBReadRedPacketView", "initWithFrame:completeCount:", 0],
     ["WBNavLotteryButton", "initWithFrame:", 0],
+    ["WBVideoLuckyMoneyButton", "initWithFrame:", 0],
+  ],
+  videoads: [
+    ["WBVideoItem", "instreamAds", 0],
+    ["WBVideoInstreamAdItem", "updateWithDictionary:", 0],
+    ["WBVideoInstreamAdPluginView", "visibilityWithPlaybackState:presentationState:", 0],
+    ["WBVideoInstreamAdPluginView", "_updateCurrentAdController", 0],
+    ["WBVideoInstreamAdController", "preRollItems", 0],
+    ["WBVideoInstreamAdController", "midRollItems", 0],
+    ["WBVideoInstreamAdController", "postRollItems", 0],
+    ["WBAdVideoCacheManager", "triggerDownload", 0],
+    ["WBAdVideoCacheManager", "cacheForVideoAd:", 0],
   ],
   commentads: [
     ["WBContentHeaderTrendCell", "setupCellData:", 0],
@@ -82,8 +89,7 @@ const ALWAYS_GROUPS = {
 };
 
 // ============================================================================
-// 2. 全线程原生 NSPredicate 信息流广告过滤 (filter) — 零跨线程冲突、零字典复制
-//    所有属性访问前均通过实机核验的类名前缀守卫，绝不触发 NSUnknownKeyException。
+// 2. 全线程原生 NSPredicate 信息流广告过滤 (filter)
 // ============================================================================
 const isClass = name => `CAST(SELF, "NSString") BEGINSWITH "<${name}:"`;
 const isVarClass = (v, name) => `CAST(${v}, "NSString") BEGINSWITH "<${name}:"`;
@@ -108,18 +114,15 @@ function buildViewDataAdClause(v) {
   return `${vd} != nil AND ${vdGuard} AND (${buildStatusAdClause(`${vd}.status`)})`;
 }
 
-// 匹配 WBSCellCardGroup（cards -> WBS3FeedCard/Pic/Span -> viewData -> status）
 const CARD_GROUP_KEEP =
   `(NOT (${isClass("WBSCellCardGroup")}) OR SUBQUERY(SELF.cards, $c, ` +
   `(${isVarClass("$c", "WBS3FeedCard")} OR ${isVarClass("$c", "WBS3PicCellCard")} OR ${isVarClass("$c", "WBS3CellSpanCard")}) ` +
   `AND ${buildViewDataAdClause("$c")}).@count == 0)`;
 
-// 匹配 WBS3CategoryDummyGroupModel（subItems -> WBS3CategoryCellModel -> viewData -> status）
 const DUMMY_GROUP_KEEP =
   `(NOT (${isClass("WBS3CategoryDummyGroupModel")}) OR SUBQUERY(SELF.subItems, $m, ` +
   `${isVarClass("$m", "WBS3CategoryCellModel")} AND ${buildViewDataAdClause("$m")}).@count == 0)`;
 
-// 匹配直接传入的 WBS3CategoryCellModel 或 WBStatus
 const DIRECT_MODEL_KEEP =
   `(NOT (${isClass("WBS3CategoryCellModel")}) OR NOT (${buildViewDataAdClause("SELF")})) AND ` +
   `(NOT (${isClass("WBStatus")}) OR NOT (${buildStatusAdClause("SELF")}))`;
@@ -135,7 +138,7 @@ const FILTER_GROUPS = {
   ],
 };
 
-const switches = { splash: [], feedads: [], commentads: [] };
+const switches = { splash: [], feedads: [], videoads: [], commentads: [] };
 const stats = { alwaysOk: 0, alwaysMiss: 0, filterOk: 0, filterMiss: 0, hookOk: 0, hookMiss: 0 };
 
 for (const key in ALWAYS_GROUPS) {
@@ -176,7 +179,9 @@ function installHook(classSpec, sel, fn) {
   return false;
 }
 
-// 开屏广告兜底关闭
+// ============================================================================
+// 3. 开屏广告、右上角红包/抽奖按钮及视频红包挂件彻底隐藏
+// ============================================================================
 installHook("WBAdSdkFlashAdView", "didMoveToSuperview", (self, orig) => {
   orig();
   if (!pref("splash")) return;
@@ -190,8 +195,58 @@ installHook("WBAdSdkFlashAdView", "didMoveToSuperview", (self, orig) => {
   } catch (e) {}
 });
 
+const hiddenFloatingAds = new Set();
+
+function hideFloatingView(v, hide) {
+  if (!v || !v.__h) return;
+  try {
+    if (hide) {
+      v.setHidden_(true);
+      v.setAlpha_(0);
+      v.setUserInteractionEnabled_(false);
+      hiddenFloatingAds.add(v.__h);
+    } else if (hiddenFloatingAds.has(v.__h)) {
+      v.setHidden_(false);
+      v.setAlpha_(1);
+      v.setUserInteractionEnabled_(true);
+      hiddenFloatingAds.delete(v.__h);
+    }
+  } catch (e) {}
+}
+
+function sweepFloatingAds() {
+  const hideSplash = !!pref("splash");
+  const hideVideo = !!pref("videoads");
+  for (const cname of ["WBNavLotteryButton", "WBReadRedPacketView"]) {
+    try {
+      for (const v of (views(cname) || [])) hideFloatingView(v, hideSplash);
+    } catch (e) {}
+  }
+  try {
+    for (const v of (views("WBVideoLuckyMoneyButton") || [])) hideFloatingView(v, hideSplash || hideVideo);
+  } catch (e) {}
+}
+
+for (const cname of ["WBNavLotteryButton", "WBReadRedPacketView", "WBVideoLuckyMoneyButton"]) {
+  const prefCheck = cname === "WBVideoLuckyMoneyButton"
+    ? () => !!(pref("splash") || pref("videoads"))
+    : () => !!pref("splash");
+  if (hasMethod(cname, "didMoveToWindow")) {
+    installHook(cname, "didMoveToWindow", (self, orig) => {
+      orig();
+      if (prefCheck()) hideFloatingView(self, true);
+    });
+  }
+  if (hasMethod(cname, "layoutSubviews")) {
+    installHook(cname, "layoutSubviews", (self, orig) => {
+      orig();
+      if (prefCheck()) hideFloatingView(self, true);
+    });
+  }
+}
+
 // ============================================================================
-// 3. 兼容层信息流与评论区广告 Hook（主线程安全）
+// 4. 兼容层信息流与评论区广告 Hook（主线程安全）
 // ============================================================================
 const AD_TYPE_RE = /(?:广告|廣告|热推|熱推|推广)/;
 const SUPER_TOPIC_CARD_RE = /(?:超话里的好友|你可能感兴趣的超话|热门超话|推荐超话)/;
@@ -324,7 +379,7 @@ installHook("WBTrendCommentCell", "setupCellData:", (self, orig, data) => {
 });
 
 // ============================================================================
-// 4. 去除底部 Tab 栏「视频」（适配 iOS 27 原生液态玻璃 UITabBar + 兼容 WBTabBarOverlay）
+// 5. 去除底部 Tab 栏「视频」并保留/恢复所有剩余 Tab 图标（修复「消息」无图标）
 // ============================================================================
 const VIDEO_TAB_LABELS = new Set(["视频", "视频号", "小视频", "Video", "Videos"]);
 const SUPERTOPIC_TAB_LABELS = new Set(["超话", "超话社区", "SuperTopic"]);
@@ -399,6 +454,50 @@ function shouldHideTabVC(vc) {
 
 let savedFullTabVCs = null;
 let inSetTabVCs = false;
+const savedTabItemMeta = new Map();
+
+function snapshotTabItems(vcs) {
+  if (!Array.isArray(vcs)) return;
+  for (const vc of vcs) {
+    if (!vc || !vc.__h) continue;
+    const tbi = safeCall(vc, "tabBarItem");
+    if (!tbi || !tbi.__h) continue;
+    const img = safeCall(tbi, "image") || safeCall(tbi, "image4iOS7");
+    const selImg = safeCall(tbi, "selectedImage") || safeCall(tbi, "selectedImage4iOS7");
+    const title = safeCall(tbi, "title") || safeCall(tbi, "title4iOS7");
+    const prev = savedTabItemMeta.get(vc.__h) || {};
+    savedTabItemMeta.set(vc.__h, {
+      image: img || prev.image || null,
+      selectedImage: selImg || prev.selectedImage || null,
+      title: title || prev.title || null,
+    });
+  }
+}
+
+function restoreTabBarIcons(vcs) {
+  if (!Array.isArray(vcs)) return;
+  for (const vc of vcs) {
+    if (!vc || !vc.__h) continue;
+    const meta = savedTabItemMeta.get(vc.__h);
+    if (!meta) continue;
+    const tbi = safeCall(vc, "tabBarItem");
+    if (!tbi || !tbi.__h) continue;
+    try {
+      const curImg = safeCall(tbi, "image");
+      const curSel = safeCall(tbi, "selectedImage");
+      const curTitle = safeCall(tbi, "title");
+      if (!curImg && meta.image && tbi.respondsToSelector_("setImage:")) {
+        tbi.setImage_(meta.image);
+      }
+      if (!curSel && meta.selectedImage && tbi.respondsToSelector_("setSelectedImage:")) {
+        tbi.setSelectedImage_(meta.selectedImage);
+      }
+      if ((!curTitle || !String(curTitle).length) && meta.title && tbi.respondsToSelector_("setTitle:")) {
+        tbi.setTitle_(meta.title);
+      }
+    } catch (e) {}
+  }
+}
 
 function syncNativeTabBar(reason) {
   if (inSetTabVCs) return;
@@ -407,6 +506,7 @@ function syncNativeTabBar(reason) {
   try {
     const cur = safeCall(root, "viewControllers");
     if (!Array.isArray(cur) || !cur.length) return;
+    snapshotTabItems(cur);
     if (!savedFullTabVCs || cur.length > savedFullTabVCs.length) {
       savedFullTabVCs = cur.slice();
     }
@@ -417,12 +517,16 @@ function syncNativeTabBar(reason) {
     const same =
       cur.length === target.length &&
       cur.every((vc, i) => vc && target[i] && vc.__h === target[i].__h);
-    if (same) return;
+    if (same) {
+      restoreTabBarIcons(cur);
+      return;
+    }
 
     const curSel = safeCall(root, "selectedViewController");
     inSetTabVCs = true;
     try {
       root.setViewControllers_animated_(target, false);
+      restoreTabBarIcons(target);
       if (curSel && curSel.__h) {
         const newIdx = target.findIndex(vc => vc && vc.__h === curSel.__h);
         root.setSelectedIndex_(newIdx >= 0 ? newIdx : 0);
@@ -430,6 +534,8 @@ function syncNativeTabBar(reason) {
     } finally {
       inSetTabVCs = false;
     }
+    after(0.15, () => restoreTabBarIcons(target));
+    after(0.6, () => restoreTabBarIcons(target));
     say(`WBNoAds: native tabBar synced (${base.length} -> ${target.length} tabs, ${reason})`);
   } catch (e) {
     debugLog(`syncNativeTabBar(${reason}) err: ${e}`);
@@ -441,8 +547,10 @@ const tabCtrlClass = hasMethod("TabBarRotateController", "setViewControllers:ani
   : "WBTabBarController";
 
 installHook(tabCtrlClass, "setViewControllers:animated:", (self, orig, vcs, anim) => {
+  if (Array.isArray(vcs) && vcs.length) snapshotTabItems(vcs);
   if (inSetTabVCs || !Array.isArray(vcs) || !vcs.length) {
     orig(vcs, anim);
+    restoreTabBarIcons(vcs);
     return;
   }
   savedFullTabVCs = vcs.slice();
@@ -450,9 +558,11 @@ installHook(tabCtrlClass, "setViewControllers:animated:", (self, orig, vcs, anim
   if (kept.length > 0 && kept.length < vcs.length) {
     debugLog(`${tabCtrlClass}.setViewControllers filtered ${vcs.length} -> ${kept.length}`);
     orig(kept, anim);
+    restoreTabBarIcons(kept);
     return;
   }
   orig(vcs, anim);
+  restoreTabBarIcons(vcs);
 });
 
 installHook(tabCtrlClass, "setSelectedIndex:", (self, orig, idx) => {
@@ -469,75 +579,15 @@ installHook(tabCtrlClass, "setSelectedIndex:", (self, orig, idx) => {
   orig(idx);
 });
 
-// 兼容旧版未启用 iOS 27 原生底栏的 WBTabBarOverlay（静默去重日志）
-const origOverlayFrame = new Map();
-const hiddenOverlayBtns = new Set();
-let overlayLoggedOnce = false;
-
-function layoutCleanOverlay(container) {
-  if (!container || !container.__h) return;
-  try {
-    if (safeCall(container, "isHidden")) return;
-    const bounds = container.bounds();
-    if (!Array.isArray(bounds) || bounds.length < 4 || bounds[2] < 100) return;
-    const btns = safeCall(container, "buttons");
-    if (!Array.isArray(btns) || !btns.length) return;
-
-    const visible = [];
-    let hiddenCount = 0;
-    let restoredAny = false;
-    for (const btn of btns) {
-      if (!btn || !btn.__h) continue;
-      const frame = btn.frame();
-      if (!Array.isArray(frame) || frame.length < 4) continue;
-      if (!origOverlayFrame.has(btn.__h)) origOverlayFrame.set(btn.__h, frame.slice());
-      const saved = origOverlayFrame.get(btn.__h);
-      const labels = collectViewText(btn, 0);
-      const dropVideo = pref("hideVideoTab") && labels.some(s => VIDEO_TAB_LABELS.has(s));
-      const dropST = pref("hideSuperTopic") && labels.some(s => SUPERTOPIC_TAB_LABELS.has(s));
-      if (dropVideo || dropST) {
-        btn.setHidden_(true);
-        btn.setAlpha_(0);
-        btn.setUserInteractionEnabled_(false);
-        btn.setFrame_([-500, saved[1], 0, saved[3]]);
-        hiddenOverlayBtns.add(btn.__h);
-        hiddenCount++;
-        if (!overlayLoggedOnce) {
-          overlayLoggedOnce = true;
-          debugLog(`WBTabBarOverlay hid [${labels.join("/")}]`);
-        }
-      } else {
-        if (hiddenOverlayBtns.has(btn.__h)) {
-          btn.setHidden_(false);
-          btn.setAlpha_(1);
-          btn.setUserInteractionEnabled_(true);
-          hiddenOverlayBtns.delete(btn.__h);
-          restoredAny = true;
-        }
-        visible.push({ btn, y: saved[1], h: saved[3], cur: frame, sortX: saved[0] });
-      }
-    }
-    if ((hiddenCount > 0 || restoredAny) && visible.length > 0) {
-      visible.sort((a, b) => a.sortX - b.sortX);
-      const slotW = bounds[2] / visible.length;
-      for (let i = 0; i < visible.length; i++) {
-        const it = visible[i];
-        const targetX = i * slotW;
-        if (Math.abs(it.cur[0] - targetX) > 0.5 || Math.abs(it.cur[2] - slotW) > 0.5) {
-          it.btn.setFrame_([targetX, it.y, slotW, it.h]);
-        }
-      }
-    }
-  } catch (e) {}
+if (hasMethod("WBTabBarController", "commitItemChanges")) {
+  installHook("WBTabBarController", "commitItemChanges", (self, orig) => {
+    orig();
+    restoreTabBarIcons(safeCall(self, "viewControllers"));
+  });
 }
 
-installHook("WBTabBarOverlay", "layoutSubviews", (self, orig) => {
-  orig();
-  layoutCleanOverlay(self);
-});
-
 // ============================================================================
-// 5. 首页导航栏去除左上角「超话」与右上角抽奖按钮（基于实测 leftBarButtonItems）
+// 6. 首页导航栏去除左上角「超话」与右上角红包/抽奖按钮
 // ============================================================================
 let savedHomeLeftItems = null;
 let savedHomeRightItems = null;
@@ -571,8 +621,12 @@ function isSuperTopicBarItem(item) {
 
 function isLotteryBarItem(item) {
   if (!item || !item.__h) return false;
+  const al = String(safeCall(item, "accessibilityLabel") || "").trim();
+  if (al.includes("红包") || al.includes("抽奖") || al.includes("签到")) return true;
   const cv = safeCall(item, "customView");
-  return !!(cv && cv.__h && safeClassName(cv).includes("WBNavLotteryButton"));
+  if (!cv || !cv.__h) return false;
+  const cn = safeClassName(cv);
+  return cn.includes("Lottery") || cn.includes("RedPacket") || cn.includes("LuckyMoney") || cn.includes("Checkin");
 }
 
 function syncHomeNavBar(homeVCOverride, reason) {
@@ -582,7 +636,7 @@ function syncHomeNavBar(homeVCOverride, reason) {
     const navItem = safeCall(homeVC, "navigationItem");
     if (!navItem || !navItem.__h) return;
 
-    // 1. 左侧：去除「超话」UIBarButtonItem
+    // 左侧：去除「超话」
     const curLeft = safeCall(navItem, "leftBarButtonItems") || [];
     if (!savedHomeLeftItems || curLeft.length > savedHomeLeftItems.length) {
       savedHomeLeftItems = curLeft.slice();
@@ -613,7 +667,7 @@ function syncHomeNavBar(homeVCOverride, reason) {
       }
     }
 
-    // 2. 右侧：去除已存在的 WBNavLotteryButton（抽奖挂件，保留「菜单」按钮）
+    // 右侧：去除右上角红包/抽奖挂件（保留「菜单」按钮）
     const curRight = safeCall(navItem, "rightBarButtonItems") || [];
     if (!savedHomeRightItems || curRight.length > savedHomeRightItems.length) {
       savedHomeRightItems = curRight.slice();
@@ -630,13 +684,18 @@ function syncHomeNavBar(homeVCOverride, reason) {
       navItem.setRightBarButtonItems_animated_(targetRight, false);
       debugLog(`homeVC rightBarButtonItems updated (${curRight.length} -> ${targetRight.length}, ${reason})`);
     }
+    for (const it of savedHomeRightItems) {
+      if (isLotteryBarItem(it)) {
+        hideFloatingView(safeCall(it, "customView"), wantHideLottery);
+      }
+    }
   } catch (e) {
     debugLog(`syncHomeNavBar(${reason}) err: ${e}`);
   }
 }
 
 // ============================================================================
-// 6. 默认进入「最新微博」分组（基于实测 WBNewHomeNavTitleButton[最新微博]）
+// 7. 默认进入「最新微博」分组
 // ============================================================================
 let didAutoSwitchLatest = false;
 
@@ -654,7 +713,7 @@ function trySwitchToLatestTab(reason) {
           return true;
         }
         if (btn.respondsToSelector_("sendActionsForControlEvents:")) {
-          btn.sendActionsForControlEvents_(64); // UIControlEventTouchUpInside
+          btn.sendActionsForControlEvents_(64);
           didAutoSwitchLatest = true;
           say(`WBNoAds: switched to 最新微博 (${reason})`);
           return true;
@@ -669,7 +728,16 @@ function trySwitchToLatestTab(reason) {
 
 installHook("WBHomeViewController", "setupNavigationBar", (self, orig) => {
   orig();
-  after(0.1, () => syncHomeNavBar(self, "setupNavigationBar"));
+  after(0.1, () => {
+    syncHomeNavBar(self, "setupNavigationBar");
+    sweepFloatingAds();
+  });
+});
+
+installHook("WBHomeViewController", "viewWillAppear:", (self, orig, anim) => {
+  orig(anim);
+  syncHomeNavBar(self, "viewWillAppear");
+  sweepFloatingAds();
 });
 
 installHook("WBHomeViewController", "viewDidAppear:", (self, orig, anim) => {
@@ -677,6 +745,7 @@ installHook("WBHomeViewController", "viewDidAppear:", (self, orig, anim) => {
   after(0.2, () => {
     syncHomeNavBar(self, "viewDidAppear");
     syncNativeTabBar("viewDidAppear");
+    sweepFloatingAds();
     if (pref("defaultLatest") && !didAutoSwitchLatest) {
       trySwitchToLatestTab("viewDidAppear");
     }
@@ -684,60 +753,141 @@ installHook("WBHomeViewController", "viewDidAppear:", (self, orig, anim) => {
 });
 
 // ============================================================================
-// 7. 诊断探针（仅开启 probe 时运行：验证过滤后广告残留数、对象 description 前缀与底栏/顶栏状态）
+// 8. 诊断探针（验证 Tab 图标、右上角按钮、首页广告过滤，并动态探测视频播放器与视频信息流类）
 // ============================================================================
-let probeDone = false;
+let probeTick = 0;
+const dumpedVideoClasses = new Set();
 
-function runProbe(reason) {
+function dumpMatchingMethods(label, obj, pattern, limit) {
+  try {
+    if (!obj || !obj.__h || !obj.respondsToSelector_("_shortMethodDescription")) return;
+    const desc = String(obj._shortMethodDescription() || "");
+    const hits = [];
+    for (const line of desc.split("\n")) {
+      const s = line.trim();
+      if ((s.startsWith("-") || s.startsWith("+")) && pattern.test(s)) {
+        hits.push(s.replace(/\s+/g, " "));
+        if (hits.length >= (limit || 14)) break;
+      }
+    }
+    if (hits.length) debugLog(`methods ${label}: ${hits.join(" | ")}`);
+  } catch (e) {}
+}
+
+function getActiveTopVC() {
+  try {
+    const root = getRootTabController();
+    let vc = root ? (safeCall(root, "selectedViewController") || root) : null;
+    for (let hops = 0; vc && vc.__h && hops < 8; hops++) {
+      const pres = safeCall(vc, "presentedViewController");
+      if (pres && pres.__h) { vc = pres; continue; }
+      const top = safeCall(vc, "topViewController");
+      if (top && top.__h && top.__h !== vc.__h) { vc = top; continue; }
+      break;
+    }
+    return vc;
+  } catch (e) {
+    return null;
+  }
+}
+
+function runProbe(reason, videoOnly) {
   if (!pref("probe")) return;
   try {
-    debugLog(`=== WBNoAds ${VERSION} probe (${reason}) ===`);
+    if (!videoOnly) {
+      debugLog(`=== WBNoAds ${VERSION} probe (${reason}) ===`);
+      const root = getRootTabController();
+      if (root) {
+        const vcs = safeCall(root, "viewControllers") || [];
+        const info = vcs.map((vc, i) => {
+          const top = safeCall(vc, "topViewController") || vc;
+          const tbi = safeCall(vc, "tabBarItem");
+          const t = safeCall(tbi, "title") || "";
+          const hasI = !!safeCall(tbi, "image");
+          const hasS = !!safeCall(tbi, "selectedImage");
+          return `${i}:${safeClassName(top)}(${t},img=${hasI},sel=${hasS})`;
+        });
+        debugLog(`tabs(${vcs.length}): ${info.join(" | ")}`);
+      }
 
-    const root = getRootTabController();
-    if (root) {
-      const vcs = safeCall(root, "viewControllers") || [];
-      const names = vcs.map((vc, i) => `${i}:${safeClassName(safeCall(vc, "topViewController") || vc)}`);
-      debugLog(`nativeTabs (${vcs.length}): [${names.join(" | ")}] sel=${safeCall(root, "selectedIndex")}`);
-    }
+      const homeVC = getHomeVC();
+      if (homeVC) {
+        const ni = safeCall(homeVC, "navigationItem");
+        const l = (safeCall(ni, "leftBarButtonItems") || []).map(it => `${safeCall(it, "accessibilityLabel") || ""}:${safeClassName(safeCall(it, "customView"))}`);
+        const r = (safeCall(ni, "rightBarButtonItems") || []).map(it => `${safeCall(it, "accessibilityLabel") || ""}:${safeClassName(safeCall(it, "customView"))}`);
+        debugLog(`homeNav left=[${l.join(",")}] right=[${r.join(",")}]`);
+      }
 
-    const homeVC = getHomeVC();
-    if (homeVC) {
-      const ni = safeCall(homeVC, "navigationItem");
-      const l = (safeCall(ni, "leftBarButtonItems") || []).map(it => safeCall(it, "accessibilityLabel") || safeClassName(safeCall(it, "customView")));
-      const r = (safeCall(ni, "rightBarButtonItems") || []).map(it => safeCall(it, "accessibilityLabel") || safeClassName(safeCall(it, "customView")));
-      debugLog(`homeNav left=[${l.join(",")}] right=[${r.join(",")}]`);
-    }
+      // 抓右上角 y<120 && x>240 的可见按钮，确认右上角红包真实类名
+      const rightTop = [];
+      for (const b of (views("UIButton") || [])) {
+        if (!b || !b.__h || safeCall(b, "isHidden")) continue;
+        const win = safeCall(b, "window");
+        if (!win || !win.__h) continue;
+        const f = b.respondsToSelector_("convertRect:toView:") ? b.convertRect_toView_(b.bounds(), null) : safeCall(b, "frame");
+        if (!Array.isArray(f) || f[1] > 120 || f[1] < 0 || f[0] < 220 || f[2] < 8) continue;
+        rightTop.push(`${safeClassName(b)}[${collectViewText(b, 0).join("/")}]@${Math.round(f[0])},${Math.round(f[1])}`);
+      }
+      if (rightTop.length) debugLog(`topRightVisible: ${rightTop.join(" ; ")}`);
 
-    // 检查 WBS3DataSource 当前全部组数量、广告残留数以及前 1 条的真实 description 前缀
-    for (const lv of (views("UICollectionView") || [])) {
-      const ds = safeCall(lv, "dataSource");
-      if (!ds || !ds.__h || !safeClassName(ds).includes("WBS3")) continue;
-      const inner = safeCall(safeCall(ds, "context"), "dataSource");
-      if (!inner || !inner.__h) continue;
-      const groups = safeCall(inner, "allGroups");
-      if (!Array.isArray(groups) || !groups.length) continue;
-
-      let adCount = 0;
-      let printedDesc = false;
-      for (const g of groups) {
-        if (!g || !g.__h) continue;
-        const cards = safeCall(g, "cards") || [];
-        for (const c of cards) {
-          const vd = safeCall(c, "viewData");
-          const st = safeCall(vd, "status");
-          if (!printedDesc && st && st.__h) {
-            printedDesc = true;
-            const gd = String(safeCall(g, "description") || "").slice(0, 36).replace(/\s+/g, " ");
-            const cd = String(safeCall(c, "description") || "").slice(0, 36).replace(/\s+/g, " ");
-            const vdd = String(safeCall(vd, "description") || "").slice(0, 36).replace(/\s+/g, " ");
-            const sd = String(safeCall(st, "description") || "").slice(0, 36).replace(/\s+/g, " ");
-            debugLog(`desc prefixes: group="${gd}" card="${cd}" vd="${vdd}" status="${sd}"`);
+      // 检查首页 WBS3DataSource 过滤结果与 description 前缀
+      for (const lv of (views("UICollectionView") || [])) {
+        const ds = safeCall(lv, "dataSource");
+        if (!ds || !ds.__h || !safeClassName(ds).includes("WBS3")) continue;
+        const inner = safeCall(safeCall(ds, "context"), "dataSource");
+        if (!inner || !inner.__h) continue;
+        const groups = safeCall(inner, "allGroups");
+        if (!Array.isArray(groups) || !groups.length) continue;
+        let adCount = 0;
+        let printedDesc = false;
+        for (const g of groups) {
+          for (const c of (safeCall(g, "cards") || [])) {
+            const vd = safeCall(c, "viewData");
+            const st = safeCall(vd, "status");
+            if (!printedDesc && st && st.__h) {
+              printedDesc = true;
+              const gd = String(safeCall(g, "description") || "").slice(0, 34).replace(/\s+/g, " ");
+              const cd = String(safeCall(c, "description") || "").slice(0, 34).replace(/\s+/g, " ");
+              const vdd = String(safeCall(vd, "description") || "").slice(0, 34).replace(/\s+/g, " ");
+              const sd = String(safeCall(st, "description") || "").slice(0, 34).replace(/\s+/g, " ");
+              debugLog(`desc: g="${gd}" c="${cd}" vd="${vdd}" st="${sd}"`);
+            }
+            if (st && st.__h && isStrictAdObject(st, 0)) adCount++;
           }
-          if (st && st.__h && isStrictAdObject(st, 0)) adCount++;
+        }
+        debugLog(`WBS3DataSource.allGroups: total=${groups.length} adsLeft=${adCount}`);
+        break;
+      }
+    }
+
+    // 视频页 / 视频信息流探测（在打开视频或划视频流时自动打印真实控制器、数据源和广告视图类名）
+    const activeVC = getActiveTopVC();
+    const avName = safeClassName(activeVC);
+    if (avName && /(?:Video|Story|Tiny|Stream|Feed|Media|Player)/i.test(avName) && avName !== "WBHomeViewController") {
+      if (!dumpedVideoClasses.has(avName)) {
+        dumpedVideoClasses.add(avName);
+        debugLog(`videoScreen VC=${avName}`);
+        dumpMatchingMethods(avName, activeVC, /(?:ad|Ad|item|Item|video|Video|data|Data|model|Model|list|List|stream|Stream|insert|append|set|add)/, 14);
+      }
+      for (const lv of (views("UICollectionView") || []).concat(views("UITableView") || [])) {
+        const ds = safeCall(lv, "dataSource");
+        const dsName = safeClassName(ds);
+        if (!dsName || dsName === "WBS3CollectionViewManager" || dumpedVideoClasses.has("DS:" + dsName)) continue;
+        if (/(?:Video|Story|Tiny|Stream|Player|Media|Ad|WBSV)/i.test(dsName) || /(?:Video|Story|Tiny|Stream)/i.test(safeClassName(lv))) {
+          dumpedVideoClasses.add("DS:" + dsName);
+          debugLog(`videoList ${safeClassName(lv)} ds=${dsName}`);
+          dumpMatchingMethods(dsName, ds, /(?:ad|Ad|item|Item|video|Video|status|Status|data|Data|model|Model|set|add|insert|append|update)/, 16);
         }
       }
-      debugLog(`WBS3DataSource.allGroups: total=${groups.length} adsLeft=${adCount}`);
-      break;
+      // 探测视频页上名称含 Ad / Promo / Sponsor 的视图
+      const adViews = [];
+      for (const v of (views("UIView") || [])) {
+        const cn = safeClassName(v);
+        if (/(?:Video.*Ad|Ad.*Video|Instream|PreRoll|MidRoll|AdPlugin|AdCard|AdBanner|LuckyMoney|RedPacket)/i.test(cn)) {
+          if (!adViews.includes(cn)) adViews.push(cn);
+        }
+      }
+      if (adViews.length) debugLog(`videoAdViews: ${adViews.slice(0, 10).join(", ")}`);
     }
   } catch (e) {
     debugLog(`runProbe err: ${e}`);
@@ -745,7 +895,7 @@ function runProbe(reason) {
 }
 
 // ============================================================================
-// 8. 开关同步与初始化
+// 9. 开关同步与初始化
 // ============================================================================
 function applyPrefs() {
   for (const key in switches) {
@@ -754,20 +904,18 @@ function applyPrefs() {
   }
   syncNativeTabBar("prefs");
   syncHomeNavBar(null, "prefs");
+  sweepFloatingAds();
   if (pref("defaultLatest") && !didAutoSwitchLatest) {
     trySwitchToLatestTab("prefs");
   }
   if (pref("probe")) {
-    if (!probeDone) {
-      probeDone = true;
-      after(1.5, () => runProbe("prefs"));
-    }
-  } else {
-    probeDone = false;
+    probeTick = 0;
+    dumpedVideoClasses.clear();
   }
   debugLog(
-    `prefs synced: splash=${!!pref("splash")} feedads=${!!pref("feedads")} commentads=${!!pref("commentads")} ` +
-    `hideVideoTab=${!!pref("hideVideoTab")} hideSuperTopic=${!!pref("hideSuperTopic")} defaultLatest=${!!pref("defaultLatest")}`
+    `prefs synced: splash=${!!pref("splash")} feedads=${!!pref("feedads")} videoads=${!!pref("videoads")} ` +
+    `commentads=${!!pref("commentads")} hideVideoTab=${!!pref("hideVideoTab")} hideSuperTopic=${!!pref("hideSuperTopic")} ` +
+    `defaultLatest=${!!pref("defaultLatest")}`
   );
 }
 
@@ -777,14 +925,25 @@ onPrefs(applyPrefs);
 after(0.8, () => {
   syncNativeTabBar("init1");
   syncHomeNavBar(null, "init1");
+  sweepFloatingAds();
   trySwitchToLatestTab("init1");
 });
 
 after(3.0, () => {
   syncNativeTabBar("init2");
   syncHomeNavBar(null, "init2");
+  sweepFloatingAds();
   trySwitchToLatestTab("init2");
-  if (pref("probe")) runProbe("init");
+  if (pref("probe")) runProbe("init", false);
+});
+
+const stopVideoProbe = every(5, () => {
+  if (!pref("probe")) return;
+  if (++probeTick > 10) {
+    stopVideoProbe();
+    return;
+  }
+  runProbe(`tick${probeTick}`, true);
 });
 
 say(

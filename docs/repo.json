@@ -5,13 +5,13 @@
   {
    "id": "com.ephs.wbnoads",
    "name": "微博去广告增强",
-   "version": "1.0.3",
+   "version": "1.0.4",
    "author": "EPHS",
-   "description": "去除微博开屏/信息流/评论区广告，隐藏底部视频与超话标签、屏蔽首页超话入口与推荐卡，并支持默认进入「最新微博」分组，各项支持独立开关。",
+   "description": "去除微博开屏/信息流/视频/评论区广告及右上角红包挂件，隐藏底部视频标签与首页左上角超话入口，并支持默认进入「最新微博」分组，各项支持独立开关。",
    "section": "Apps",
    "app": "com.sina.weibo",
-   "file": "packages/com.ephs.wbnoads-1.0.3.json",
-   "sha256": "5e83c132237a801996ab326f7a3faede2c90c2de022bdc185758432751437ba6",
+   "file": "packages/com.ephs.wbnoads-1.0.4.json",
+   "sha256": "e58eaa154da4e0c05a23e63046f176ddbcda0709eefd3381c2ee0f36b7b245ee",
    "icon": "icons/com.ephs.wbnoads.png"
   },
   {
