@@ -399,8 +399,9 @@ def main():
                 return f'{wb_cls(v, "WBS3CategoryCellModel")} AND (({wb_vd(v)}) OR ({v}.itemId != nil AND {v}.itemId BEGINSWITH "finder_window_CardType:118"))'
             cg = f'(NOT (SELF.class.description == "WBSCellCardGroup") OR SUBQUERY(SELF.cards, $c, ({wb_cls("$c", "WBS3FeedCard")} OR {wb_cls("$c", "WBS3PicCellCard")} OR {wb_cls("$c", "WBS3CellSpanCard")}) AND {wb_vd("$c")}).@count == 0)'
             dg = f'(NOT (SELF.class.description == "WBS3CategoryDummyGroupModel") OR SUBQUERY(SELF.subItems, $m, {wb_cm("$m")}).@count == 0)'
+            sg = f'(NOT (SELF.class.description == "WBS3CategoryGroupModel") OR SUBQUERY(SELF.subItems, $m, {wb_cls("$m", "WBS3CategoryCellModel")} AND {wb_vd("$m")}).@count == 0)'
             dm = f'(NOT (SELF.class.description == "WBS3CategoryCellModel") OR NOT ({wb_cm("SELF")})) AND (NOT (SELF.class.description == "WBStatus") OR NOT ({wb_status("SELF")}))'
-            wb_pred = " AND ".join([cg, dg, dm])
+            wb_pred = " AND ".join([cg, dg, sg, dm])
             check_balanced(wb_pred, f"{name}/WBS3_FEED_KEEP", errors)
             if '.class.description ==' not in wb_pred:
                 errors.append(f"{name}/WBS3_FEED_KEEP: missing class.description guard")

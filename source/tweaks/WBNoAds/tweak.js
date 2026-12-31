@@ -19,7 +19,7 @@
 //   5. 底部「视频」Tab：优先走 iOS 18+/27 原生 UITab.setHidden:（不改 viewControllers 索引，不破坏任何图标），
 //      若当前微博未使用 UITab 则回退至受控 setViewControllers: 并记录 TabBar 诊断信息。
 
-const VERSION = "2.0.5";
+const VERSION = "2.0.6";
 let logBudget = 240;
 const say = msg => {
   if (logBudget > 0) {
@@ -147,11 +147,16 @@ const DUMMY_GROUP_KEEP =
   `(NOT (${isCls("WBS3CategoryDummyGroupModel")}) OR SUBQUERY(SELF.subItems, $m, ` +
   `${buildCellModelAdClause("$m")}).@count == 0)`;
 
+// 发现页信息流广告（WBS3CategoryGroupModel 内含 WBStatus 广告）仅按 WBStatus 过滤，绝不误删热搜组
+const SQUARE_GROUP_KEEP =
+  `(NOT (${isCls("WBS3CategoryGroupModel")}) OR SUBQUERY(SELF.subItems, $m, ` +
+  `${isVarCls("$m", "WBS3CategoryCellModel")} AND ${buildViewDataAdClause("$m")}).@count == 0)`;
+
 const DIRECT_MODEL_KEEP =
   `(NOT (${isCls("WBS3CategoryCellModel")}) OR NOT (${buildCellModelAdClause("SELF")})) AND ` +
   `(NOT (${isCls("WBStatus")}) OR NOT (${buildStatusAdClause("SELF")}))`;
 
-const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, DUMMY_GROUP_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
+const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, DUMMY_GROUP_KEEP, SQUARE_GROUP_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
 
 // 2B. UIKit UINavigationItem 左侧去「超话」— 搜索返回首页 0ms 零闪现
 const NAV_LEFT_KEEP =
@@ -378,11 +383,30 @@ installHook("WBFeedGroup", "status", (self, orig) => {
   return arr;
 });
 
+function isLegacyBannerOrPromoCard(card) {
+  if (!card || typeof card !== "object" || !card.__h) return false;
+  try {
+    if (card.respondsToSelector_("cardType") && Number(card.cardType()) === 118) return true;
+    if (card.respondsToSelector_("itemid")) {
+      const iid = String(card.itemid() || "");
+      if (iid.startsWith("finder_window_CardType:118")) return true;
+    }
+    if (card.respondsToSelector_("promotion")) {
+      const p = card.promotion();
+      if (p !== null && p !== undefined) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 installHook("WBCardListBaseItem", "pageCards", (self, orig) => {
   const arr = orig();
   if (!Array.isArray(arr) || !arr.length || (!pref("feedads") && !pref("hideSuperTopic"))) return arr;
   try {
-    const kept = arr.filter(card => !shouldDropLegacyItem(card));
+    const kept = arr.filter(card => {
+      if (pref("feedads") && isLegacyBannerOrPromoCard(card)) return false;
+      return !shouldDropLegacyItem(card);
+    });
     if (kept.length < arr.length) return kept;
   } catch (e) {}
   return arr;
@@ -394,10 +418,7 @@ installHook("WBPageMultiCardCard", "subcards", (self, orig) => {
   try {
     const kept = arr.filter(card => {
       if (!card || !card.__h) return true;
-      if (safeClassName(card) === "WBPageSingleTextCard" && card.respondsToSelector_("promotion")) {
-        const p = card.promotion();
-        if (p !== null && p !== undefined) return false;
-      }
+      if (isLegacyBannerOrPromoCard(card)) return false;
       return !shouldDropLegacyItem(card);
     });
     if (kept.length < arr.length) return kept;
