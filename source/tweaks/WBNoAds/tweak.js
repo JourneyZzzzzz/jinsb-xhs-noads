@@ -19,7 +19,7 @@
 //   5. 底部「视频」Tab：优先走 iOS 18+/27 原生 UITab.setHidden:（不改 viewControllers 索引，不破坏任何图标），
 //      若当前微博未使用 UITab 则回退至受控 setViewControllers: 并记录 TabBar 诊断信息。
 
-const VERSION = "2.0.3";
+const VERSION = "2.0.4";
 let logBudget = 240;
 const say = msg => {
   if (logBudget > 0) {
@@ -153,9 +153,6 @@ const DIRECT_MODEL_KEEP =
 
 const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, DUMMY_GROUP_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
 
-// 对多子项分组（WBS3CategoryGroupModel 等）只过滤其 subItems 中的广告子项，绝不误删同组正常热搜
-const WBS3_SUBITEM_KEEP = `NOT (${buildCellModelAdClause("SELF")})`;
-
 // 2B. UIKit UINavigationItem 左侧去「超话」— 搜索返回首页 0ms 零闪现
 const NAV_LEFT_KEEP =
   `(NOT (${isClass("UIBarButtonItem")}) OR (` +
@@ -186,10 +183,6 @@ const FILTER_GROUPS = {
     ["WBSquareStreamDataProvider", "onDataChange:toStreamModel:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
     ["WBMyTabDataProvider", "handelData:streamData:source:type:", 0, WBS3_FEED_KEEP],
     ["WBMyTabDataProvider", "onDataChange:toListController:WithModule:source:andType:", 0, WBS3_FEED_KEEP],
-    ["WBS3CategoryGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
-    ["WBS3CategoryGridGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
-    ["WBS3CategoryStreamGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
-    ["WBS3CategoryDummyGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
   ],
   hideSuperTopic: [
     ["UINavigationItem", "setLeftBarButtonItems:", 0, NAV_LEFT_KEEP],

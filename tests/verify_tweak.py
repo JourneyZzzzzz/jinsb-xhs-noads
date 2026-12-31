@@ -401,9 +401,7 @@ def main():
             dg = f'(NOT (SELF.class.description == "WBS3CategoryDummyGroupModel") OR SUBQUERY(SELF.subItems, $m, {wb_cm("$m")}).@count == 0)'
             dm = f'(NOT (SELF.class.description == "WBS3CategoryCellModel") OR NOT ({wb_cm("SELF")})) AND (NOT (SELF.class.description == "WBStatus") OR NOT ({wb_status("SELF")}))'
             wb_pred = " AND ".join([cg, dg, dm])
-            wb_sub_pred = f'NOT ({wb_cm("SELF")})'
             check_balanced(wb_pred, f"{name}/WBS3_FEED_KEEP", errors)
-            check_balanced(wb_sub_pred, f"{name}/WBS3_SUBITEM_KEEP", errors)
             if '.class.description ==' not in wb_pred:
                 errors.append(f"{name}/WBS3_FEED_KEEP: missing class.description guard")
             nav_left = (
