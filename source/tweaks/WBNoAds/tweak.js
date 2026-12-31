@@ -1,22 +1,17 @@
 // 微博去广告增强 (WBNoAds) - jinsb 2.0 App 插件 ("app": "com.sina.weibo")
 //
-// v1.0.4 更新（针对 v1.0.3 真机反馈修复）：
-//   1. 修复「消息 Tab 丢图标」：
-//      - 移除视频 Tab 后「消息」从索引 3 移至索引 2，WBTabBarController.setViewControllers:animated: 会重置槽位 2 的图标。
-//      - 现于 setViewControllers 前按 VC 句柄快照每个 tabBarItem 的 image / selectedImage / image4iOS7 / selectedImage4iOS7 / title，
-//        切换后（含 commitItemChanges 与延时兜底）自动无损恢复，确保 4 个 Tab 图标齐全。
-//   2. 修复「右上角红包还在」：
-//      - 除移除 WBHomeViewController.navigationItem.rightBarButtonItems 中的 WBNavLotteryButton 外，
-//        同时隐藏其 customView，并实时扫除/Hook WBNavLotteryButton、WBReadRedPacketView、WBVideoLuckyMoneyButton 的
-//        didMoveToWindow 与 layoutSubviews，防止微博重新显示或二次插入。
-//   3. 新增视频贴片与视频流广告拦截（videoads 独立开关）：
-//      - 接入经微博头文件核验的 WBVideoItem(-instreamAds)、WBVideoInstreamAdItem(-updateWithDictionary:)、
-//        WBVideoInstreamAdPluginView(-visibilityWithPlaybackState:presentationState:/-_updateCurrentAdController)、
-//        WBVideoInstreamAdController(-preRollItems/-midRollItems/-postRollItems)、WBVideoLuckyMoneyButton(-initWithFrame:)。
-//      - probe 模式新增视频页/视频流控制器与数据源自动探测（打开视频并划动时抓出 2026 版视频信息流真实类与广告字段）。
+// v1.0.5 紧急修复（解决 v1.0.4 启动直接卡死）：
+//   1. 根除重入死锁与主线程阻塞：
+//      - 移除 WBNavLotteryButton / WBReadRedPacketView / WBVideoLuckyMoneyButton 的 didMoveToWindow 与 layoutSubviews JS Hook，
+//        以及 WBHomeViewController -viewWillAppear: 和 WBTabBarController -commitItemChanges 同步 Hook（这些 Hook 在同步修改 UI 时会重入触发其他 Hook 导致 jinsb 线程死锁）。
+//      - 彻底移除探针中会遍历数千视图的 views("UIView") / views("UIButton") 全量扫描。
+//   2. 修复代理句柄比较错误导致的无限重复刷新：
+//      - jinsb 每次跨桥返回的对象代理 __h 不同，v1.0.4 用 __h === 比较导致 syncNativeTabBar / syncHomeNavBar 每次都判定不一致并反复调用 setViewControllers: 与 setRightBarButtonItems:。
+//      - 改用 ObjC 原生 isEqual: 与稳定类名键（tabKey）比较与缓存，确保底栏与导航栏只更新一次，且切换 Tab 图标快照按类名稳定恢复。
+//   3. 清理 2026 实机不存在的 3 个视频缓存/插件方法，保留已命中的 6 个视频贴片拦截与轻量级视频页探针（每次仅 <4 次 RPC）。
 
-const VERSION = "1.0.4";
-let logBudget = 320;
+const VERSION = "1.0.5";
+let logBudget = 260;
 const say = msg => {
   if (logBudget > 0) {
     logBudget--;
@@ -60,8 +55,18 @@ function safeClassName(obj) {
   }
 }
 
+function sameObj(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.__h && b.__h && a.__h === b.__h) return true;
+  try {
+    if (a.respondsToSelector_("isEqual:")) return !!a.isEqual_(b);
+  } catch (e) {}
+  return false;
+}
+
 // ============================================================================
-// 1. 常量返回类 Hook (always) — 全线程生效、零开销
+// 1. 常量返回类 Hook (always) — 全线程生效、零开销（全部经 2026 实机命中核验）
 // ============================================================================
 const ALWAYS_GROUPS = {
   splash: [
@@ -75,13 +80,10 @@ const ALWAYS_GROUPS = {
   videoads: [
     ["WBVideoItem", "instreamAds", 0],
     ["WBVideoInstreamAdItem", "updateWithDictionary:", 0],
-    ["WBVideoInstreamAdPluginView", "visibilityWithPlaybackState:presentationState:", 0],
     ["WBVideoInstreamAdPluginView", "_updateCurrentAdController", 0],
     ["WBVideoInstreamAdController", "preRollItems", 0],
     ["WBVideoInstreamAdController", "midRollItems", 0],
     ["WBVideoInstreamAdController", "postRollItems", 0],
-    ["WBAdVideoCacheManager", "triggerDownload", 0],
-    ["WBAdVideoCacheManager", "cacheForVideoAd:", 0],
   ],
   commentads: [
     ["WBContentHeaderTrendCell", "setupCellData:", 0],
@@ -180,7 +182,7 @@ function installHook(classSpec, sel, fn) {
 }
 
 // ============================================================================
-// 3. 开屏广告、右上角红包/抽奖按钮及视频红包挂件彻底隐藏
+// 3. 开屏广告兜底与悬浮红包视图清理（不 Hook layoutSubviews/didMoveToWindow，避免重入死锁）
 // ============================================================================
 installHook("WBAdSdkFlashAdView", "didMoveToSuperview", (self, orig) => {
   orig();
@@ -195,21 +197,18 @@ installHook("WBAdSdkFlashAdView", "didMoveToSuperview", (self, orig) => {
   } catch (e) {}
 });
 
-const hiddenFloatingAds = new Set();
-
 function hideFloatingView(v, hide) {
   if (!v || !v.__h) return;
   try {
+    const curHidden = !!safeCall(v, "isHidden");
     if (hide) {
-      v.setHidden_(true);
+      if (!curHidden) v.setHidden_(true);
       v.setAlpha_(0);
       v.setUserInteractionEnabled_(false);
-      hiddenFloatingAds.add(v.__h);
-    } else if (hiddenFloatingAds.has(v.__h)) {
-      v.setHidden_(false);
+    } else {
+      if (curHidden) v.setHidden_(false);
       v.setAlpha_(1);
       v.setUserInteractionEnabled_(true);
-      hiddenFloatingAds.delete(v.__h);
     }
   } catch (e) {}
 }
@@ -225,24 +224,6 @@ function sweepFloatingAds() {
   try {
     for (const v of (views("WBVideoLuckyMoneyButton") || [])) hideFloatingView(v, hideSplash || hideVideo);
   } catch (e) {}
-}
-
-for (const cname of ["WBNavLotteryButton", "WBReadRedPacketView", "WBVideoLuckyMoneyButton"]) {
-  const prefCheck = cname === "WBVideoLuckyMoneyButton"
-    ? () => !!(pref("splash") || pref("videoads"))
-    : () => !!pref("splash");
-  if (hasMethod(cname, "didMoveToWindow")) {
-    installHook(cname, "didMoveToWindow", (self, orig) => {
-      orig();
-      if (prefCheck()) hideFloatingView(self, true);
-    });
-  }
-  if (hasMethod(cname, "layoutSubviews")) {
-    installHook(cname, "layoutSubviews", (self, orig) => {
-      orig();
-      if (prefCheck()) hideFloatingView(self, true);
-    });
-  }
 }
 
 // ============================================================================
@@ -379,13 +360,13 @@ installHook("WBTrendCommentCell", "setupCellData:", (self, orig, data) => {
 });
 
 // ============================================================================
-// 5. 去除底部 Tab 栏「视频」并保留/恢复所有剩余 Tab 图标（修复「消息」无图标）
+// 5. 去除底部 Tab 栏「视频」并按稳定类名恢复所有剩余 Tab 图标
 // ============================================================================
 const VIDEO_TAB_LABELS = new Set(["视频", "视频号", "小视频", "Video", "Videos"]);
 const SUPERTOPIC_TAB_LABELS = new Set(["超话", "超话社区", "SuperTopic"]);
 
 function collectViewText(view, depth) {
-  if (!view || !view.__h || depth > 3) return [];
+  if (!view || !view.__h || depth > 2) return [];
   const texts = [];
   const push = v => {
     if (typeof v === "string") {
@@ -398,14 +379,6 @@ function collectViewText(view, depth) {
     if (view.respondsToSelector_("currentTitle")) push(view.currentTitle());
     if (view.respondsToSelector_("accessibilityLabel")) push(view.accessibilityLabel());
     if (view.respondsToSelector_("text")) push(view.text());
-    if (view.respondsToSelector_("item")) {
-      const it = view.item();
-      if (it && it.__h) {
-        if (it.respondsToSelector_("title")) push(it.title());
-        if (it.respondsToSelector_("title4iOS7")) push(it.title4iOS7());
-        if (it.respondsToSelector_("accessibilityLabel")) push(it.accessibilityLabel());
-      }
-    }
     const subs = view.respondsToSelector_("subviews") ? view.subviews() : null;
     if (Array.isArray(subs)) {
       for (const s of subs) {
@@ -433,12 +406,17 @@ function getRootTabController() {
   return null;
 }
 
+function tabKey(vc) {
+  if (!vc || !vc.__h) return "";
+  const top = safeCall(vc, "topViewController") || vc;
+  return safeClassName(top) || safeClassName(vc);
+}
+
 function shouldHideTabVC(vc) {
   if (!vc || !vc.__h) return false;
-  const top = safeCall(vc, "topViewController") || vc;
-  const cn = safeClassName(top);
+  const cn = tabKey(vc);
   const tbi = safeCall(vc, "tabBarItem");
-  const title = String(safeCall(tbi, "title") || safeCall(vc, "title") || safeCall(top, "title") || "").trim();
+  const title = String(safeCall(tbi, "title") || safeCall(vc, "title") || "").trim();
   if (pref("hideVideoTab")) {
     if (cn === "WBVideoChannelViewController" || cn.includes("VideoChannel") || VIDEO_TAB_LABELS.has(title)) {
       return true;
@@ -454,19 +432,20 @@ function shouldHideTabVC(vc) {
 
 let savedFullTabVCs = null;
 let inSetTabVCs = false;
-const savedTabItemMeta = new Map();
+const savedTabItemMeta = new Map(); // key = stable top-VC class name
 
 function snapshotTabItems(vcs) {
   if (!Array.isArray(vcs)) return;
   for (const vc of vcs) {
-    if (!vc || !vc.__h) continue;
+    const key = tabKey(vc);
+    if (!key) continue;
     const tbi = safeCall(vc, "tabBarItem");
     if (!tbi || !tbi.__h) continue;
     const img = safeCall(tbi, "image") || safeCall(tbi, "image4iOS7");
     const selImg = safeCall(tbi, "selectedImage") || safeCall(tbi, "selectedImage4iOS7");
     const title = safeCall(tbi, "title") || safeCall(tbi, "title4iOS7");
-    const prev = savedTabItemMeta.get(vc.__h) || {};
-    savedTabItemMeta.set(vc.__h, {
+    const prev = savedTabItemMeta.get(key) || {};
+    savedTabItemMeta.set(key, {
       image: img || prev.image || null,
       selectedImage: selImg || prev.selectedImage || null,
       title: title || prev.title || null,
@@ -477,8 +456,9 @@ function snapshotTabItems(vcs) {
 function restoreTabBarIcons(vcs) {
   if (!Array.isArray(vcs)) return;
   for (const vc of vcs) {
-    if (!vc || !vc.__h) continue;
-    const meta = savedTabItemMeta.get(vc.__h);
+    const key = tabKey(vc);
+    if (!key) continue;
+    const meta = savedTabItemMeta.get(key);
     if (!meta) continue;
     const tbi = safeCall(vc, "tabBarItem");
     if (!tbi || !tbi.__h) continue;
@@ -488,6 +468,7 @@ function restoreTabBarIcons(vcs) {
       const curTitle = safeCall(tbi, "title");
       if (!curImg && meta.image && tbi.respondsToSelector_("setImage:")) {
         tbi.setImage_(meta.image);
+        debugLog(`restored tab image for ${key}`);
       }
       if (!curSel && meta.selectedImage && tbi.respondsToSelector_("setSelectedImage:")) {
         tbi.setSelectedImage_(meta.selectedImage);
@@ -516,26 +497,32 @@ function syncNativeTabBar(reason) {
 
     const same =
       cur.length === target.length &&
-      cur.every((vc, i) => vc && target[i] && vc.__h === target[i].__h);
+      cur.every((vc, i) => sameObj(vc, target[i]) || tabKey(vc) === tabKey(target[i]));
     if (same) {
       restoreTabBarIcons(cur);
       return;
     }
 
     const curSel = safeCall(root, "selectedViewController");
+    const curSelKey = tabKey(curSel);
     inSetTabVCs = true;
     try {
       root.setViewControllers_animated_(target, false);
-      restoreTabBarIcons(target);
       if (curSel && curSel.__h) {
-        const newIdx = target.findIndex(vc => vc && vc.__h === curSel.__h);
+        const newIdx = target.findIndex(vc => sameObj(vc, curSel) || tabKey(vc) === curSelKey);
         root.setSelectedIndex_(newIdx >= 0 ? newIdx : 0);
       }
     } finally {
       inSetTabVCs = false;
     }
-    after(0.15, () => restoreTabBarIcons(target));
-    after(0.6, () => restoreTabBarIcons(target));
+    after(0.2, () => {
+      const r = getRootTabController();
+      if (r) restoreTabBarIcons(safeCall(r, "viewControllers"));
+    });
+    after(0.8, () => {
+      const r = getRootTabController();
+      if (r) restoreTabBarIcons(safeCall(r, "viewControllers"));
+    });
     say(`WBNoAds: native tabBar synced (${base.length} -> ${target.length} tabs, ${reason})`);
   } catch (e) {
     debugLog(`syncNativeTabBar(${reason}) err: ${e}`);
@@ -547,22 +534,23 @@ const tabCtrlClass = hasMethod("TabBarRotateController", "setViewControllers:ani
   : "WBTabBarController";
 
 installHook(tabCtrlClass, "setViewControllers:animated:", (self, orig, vcs, anim) => {
-  if (Array.isArray(vcs) && vcs.length) snapshotTabItems(vcs);
   if (inSetTabVCs || !Array.isArray(vcs) || !vcs.length) {
     orig(vcs, anim);
-    restoreTabBarIcons(vcs);
     return;
   }
+  snapshotTabItems(vcs);
   savedFullTabVCs = vcs.slice();
   const kept = vcs.filter(vc => !shouldHideTabVC(vc));
   if (kept.length > 0 && kept.length < vcs.length) {
     debugLog(`${tabCtrlClass}.setViewControllers filtered ${vcs.length} -> ${kept.length}`);
     orig(kept, anim);
-    restoreTabBarIcons(kept);
+    after(0.2, () => {
+      const r = getRootTabController();
+      if (r) restoreTabBarIcons(safeCall(r, "viewControllers"));
+    });
     return;
   }
   orig(vcs, anim);
-  restoreTabBarIcons(vcs);
 });
 
 installHook(tabCtrlClass, "setSelectedIndex:", (self, orig, idx) => {
@@ -579,15 +567,8 @@ installHook(tabCtrlClass, "setSelectedIndex:", (self, orig, idx) => {
   orig(idx);
 });
 
-if (hasMethod("WBTabBarController", "commitItemChanges")) {
-  installHook("WBTabBarController", "commitItemChanges", (self, orig) => {
-    orig();
-    restoreTabBarIcons(safeCall(self, "viewControllers"));
-  });
-}
-
 // ============================================================================
-// 6. 首页导航栏去除左上角「超话」与右上角红包/抽奖按钮
+// 6. 首页导航栏去除左上角「超话」与右上角红包/抽奖按钮（仅异步触发，用 isEqual: 防重）
 // ============================================================================
 let savedHomeLeftItems = null;
 let savedHomeRightItems = null;
@@ -629,6 +610,14 @@ function isLotteryBarItem(item) {
   return cn.includes("Lottery") || cn.includes("RedPacket") || cn.includes("LuckyMoney") || cn.includes("Checkin");
 }
 
+function sameItemArray(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!sameObj(a[i], b[i])) return false;
+  }
+  return true;
+}
+
 function syncHomeNavBar(homeVCOverride, reason) {
   try {
     const homeVC = homeVCOverride || getHomeVC();
@@ -646,25 +635,12 @@ function syncHomeNavBar(homeVCOverride, reason) {
       ? savedHomeLeftItems.filter(it => !isSuperTopicBarItem(it))
       : savedHomeLeftItems.slice();
 
-    const leftSame =
-      curLeft.length === targetLeft.length &&
-      curLeft.every((it, i) => it && targetLeft[i] && it.__h === targetLeft[i].__h);
-    if (!leftSame) {
+    if (!sameItemArray(curLeft, targetLeft)) {
       navItem.setLeftBarButtonItems_animated_(targetLeft, false);
       if (targetLeft.length === 0 && navItem.respondsToSelector_("setLeftBarButtonItem:")) {
         navItem.setLeftBarButtonItem_(null);
       }
       debugLog(`homeVC leftBarButtonItems updated (${curLeft.length} -> ${targetLeft.length}, ${reason})`);
-    }
-    for (const it of savedHomeLeftItems) {
-      if (isSuperTopicBarItem(it)) {
-        const cv = safeCall(it, "customView");
-        if (cv && cv.__h) {
-          cv.setHidden_(wantHideST);
-          cv.setAlpha_(wantHideST ? 0 : 1);
-          cv.setUserInteractionEnabled_(!wantHideST);
-        }
-      }
     }
 
     // 右侧：去除右上角红包/抽奖挂件（保留「菜单」按钮）
@@ -677,10 +653,7 @@ function syncHomeNavBar(homeVCOverride, reason) {
       ? savedHomeRightItems.filter(it => !isLotteryBarItem(it))
       : savedHomeRightItems.slice();
 
-    const rightSame =
-      curRight.length === targetRight.length &&
-      curRight.every((it, i) => it && targetRight[i] && it.__h === targetRight[i].__h);
-    if (!rightSame) {
+    if (!sameItemArray(curRight, targetRight)) {
       navItem.setRightBarButtonItems_animated_(targetRight, false);
       debugLog(`homeVC rightBarButtonItems updated (${curRight.length} -> ${targetRight.length}, ${reason})`);
     }
@@ -728,22 +701,16 @@ function trySwitchToLatestTab(reason) {
 
 installHook("WBHomeViewController", "setupNavigationBar", (self, orig) => {
   orig();
-  after(0.1, () => {
-    syncHomeNavBar(self, "setupNavigationBar");
+  after(0.15, () => {
+    syncHomeNavBar(null, "setupNavigationBar");
     sweepFloatingAds();
   });
 });
 
-installHook("WBHomeViewController", "viewWillAppear:", (self, orig, anim) => {
-  orig(anim);
-  syncHomeNavBar(self, "viewWillAppear");
-  sweepFloatingAds();
-});
-
 installHook("WBHomeViewController", "viewDidAppear:", (self, orig, anim) => {
   orig(anim);
-  after(0.2, () => {
-    syncHomeNavBar(self, "viewDidAppear");
+  after(0.25, () => {
+    syncHomeNavBar(null, "viewDidAppear");
     syncNativeTabBar("viewDidAppear");
     sweepFloatingAds();
     if (pref("defaultLatest") && !didAutoSwitchLatest) {
@@ -753,10 +720,16 @@ installHook("WBHomeViewController", "viewDidAppear:", (self, orig, anim) => {
 });
 
 // ============================================================================
-// 8. 诊断探针（验证 Tab 图标、右上角按钮、首页广告过滤，并动态探测视频播放器与视频信息流类）
+// 8. 轻量诊断探针（绝不扫 UIView/UIButton，仅查顶层 VC 与最多前 8 组 WBS3）
 // ============================================================================
 let probeTick = 0;
 const dumpedVideoClasses = new Set();
+const HOME_TAB_VCS = new Set([
+  "WBHomeViewController",
+  "WBSSquareViewController",
+  "MMMessageHomeViewController",
+  "WBMyTabViewController",
+]);
 
 function dumpMatchingMethods(label, obj, pattern, limit) {
   try {
@@ -767,7 +740,7 @@ function dumpMatchingMethods(label, obj, pattern, limit) {
       const s = line.trim();
       if ((s.startsWith("-") || s.startsWith("+")) && pattern.test(s)) {
         hits.push(s.replace(/\s+/g, " "));
-        if (hits.length >= (limit || 14)) break;
+        if (hits.length >= (limit || 12)) break;
       }
     }
     if (hits.length) debugLog(`methods ${label}: ${hits.join(" | ")}`);
@@ -776,19 +749,29 @@ function dumpMatchingMethods(label, obj, pattern, limit) {
 
 function getActiveTopVC() {
   try {
-    const root = getRootTabController();
-    let vc = root ? (safeCall(root, "selectedViewController") || root) : null;
-    for (let hops = 0; vc && vc.__h && hops < 8; hops++) {
-      const pres = safeCall(vc, "presentedViewController");
-      if (pres && pres.__h) { vc = pres; continue; }
-      const top = safeCall(vc, "topViewController");
-      if (top && top.__h && top.__h !== vc.__h) { vc = top; continue; }
-      break;
+    const UIApp = cls("UIApplication");
+    if (!UIApp) return null;
+    const wins = safeCall(UIApp.sharedApplication(), "windows") || [];
+    // 优先检查最上层可见窗口的 rootViewController（兼容独立视频播放窗口）
+    for (let i = wins.length - 1; i >= 0; i--) {
+      const w = wins[i];
+      if (!w || !w.__h || safeCall(w, "isHidden")) continue;
+      let vc = safeCall(w, "rootViewController");
+      if (!vc || !vc.__h) continue;
+      for (let hops = 0; vc && vc.__h && hops < 8; hops++) {
+        const pres = safeCall(vc, "presentedViewController");
+        if (pres && pres.__h) { vc = pres; continue; }
+        const sel = safeCall(vc, "selectedViewController");
+        if (sel && sel.__h && !sameObj(sel, vc)) { vc = sel; continue; }
+        const top = safeCall(vc, "topViewController");
+        if (top && top.__h && !sameObj(top, vc)) { vc = top; continue; }
+        break;
+      }
+      const cn = safeClassName(vc);
+      if (cn && !cn.startsWith("UI") && !cn.startsWith("_UI")) return vc;
     }
-    return vc;
-  } catch (e) {
-    return null;
-  }
+  } catch (e) {}
+  return null;
 }
 
 function runProbe(reason, videoOnly) {
@@ -800,12 +783,11 @@ function runProbe(reason, videoOnly) {
       if (root) {
         const vcs = safeCall(root, "viewControllers") || [];
         const info = vcs.map((vc, i) => {
-          const top = safeCall(vc, "topViewController") || vc;
           const tbi = safeCall(vc, "tabBarItem");
           const t = safeCall(tbi, "title") || "";
           const hasI = !!safeCall(tbi, "image");
           const hasS = !!safeCall(tbi, "selectedImage");
-          return `${i}:${safeClassName(top)}(${t},img=${hasI},sel=${hasS})`;
+          return `${i}:${tabKey(vc)}(${t},img=${hasI},sel=${hasS})`;
         });
         debugLog(`tabs(${vcs.length}): ${info.join(" | ")}`);
       }
@@ -818,19 +800,6 @@ function runProbe(reason, videoOnly) {
         debugLog(`homeNav left=[${l.join(",")}] right=[${r.join(",")}]`);
       }
 
-      // 抓右上角 y<120 && x>240 的可见按钮，确认右上角红包真实类名
-      const rightTop = [];
-      for (const b of (views("UIButton") || [])) {
-        if (!b || !b.__h || safeCall(b, "isHidden")) continue;
-        const win = safeCall(b, "window");
-        if (!win || !win.__h) continue;
-        const f = b.respondsToSelector_("convertRect:toView:") ? b.convertRect_toView_(b.bounds(), null) : safeCall(b, "frame");
-        if (!Array.isArray(f) || f[1] > 120 || f[1] < 0 || f[0] < 220 || f[2] < 8) continue;
-        rightTop.push(`${safeClassName(b)}[${collectViewText(b, 0).join("/")}]@${Math.round(f[0])},${Math.round(f[1])}`);
-      }
-      if (rightTop.length) debugLog(`topRightVisible: ${rightTop.join(" ; ")}`);
-
-      // 检查首页 WBS3DataSource 过滤结果与 description 前缀
       for (const lv of (views("UICollectionView") || [])) {
         const ds = safeCall(lv, "dataSource");
         if (!ds || !ds.__h || !safeClassName(ds).includes("WBS3")) continue;
@@ -839,55 +808,35 @@ function runProbe(reason, videoOnly) {
         const groups = safeCall(inner, "allGroups");
         if (!Array.isArray(groups) || !groups.length) continue;
         let adCount = 0;
-        let printedDesc = false;
-        for (const g of groups) {
+        const sample = groups.slice(0, 8);
+        for (const g of sample) {
           for (const c of (safeCall(g, "cards") || [])) {
-            const vd = safeCall(c, "viewData");
-            const st = safeCall(vd, "status");
-            if (!printedDesc && st && st.__h) {
-              printedDesc = true;
-              const gd = String(safeCall(g, "description") || "").slice(0, 34).replace(/\s+/g, " ");
-              const cd = String(safeCall(c, "description") || "").slice(0, 34).replace(/\s+/g, " ");
-              const vdd = String(safeCall(vd, "description") || "").slice(0, 34).replace(/\s+/g, " ");
-              const sd = String(safeCall(st, "description") || "").slice(0, 34).replace(/\s+/g, " ");
-              debugLog(`desc: g="${gd}" c="${cd}" vd="${vdd}" st="${sd}"`);
-            }
+            const st = safeCall(safeCall(c, "viewData"), "status");
             if (st && st.__h && isStrictAdObject(st, 0)) adCount++;
           }
         }
-        debugLog(`WBS3DataSource.allGroups: total=${groups.length} adsLeft=${adCount}`);
+        debugLog(`WBS3DataSource.allGroups: total=${groups.length} sampled=${sample.length} adsLeft=${adCount}`);
         break;
       }
     }
 
-    // 视频页 / 视频信息流探测（在打开视频或划视频流时自动打印真实控制器、数据源和广告视图类名）
+    // 轻量视频页探测：非首页 4 大 Tab 时，仅打印顶层 VC 与列表数据源类名（绝不遍历 UIView）
     const activeVC = getActiveTopVC();
     const avName = safeClassName(activeVC);
-    if (avName && /(?:Video|Story|Tiny|Stream|Feed|Media|Player)/i.test(avName) && avName !== "WBHomeViewController") {
+    if (avName && !HOME_TAB_VCS.has(avName)) {
       if (!dumpedVideoClasses.has(avName)) {
         dumpedVideoClasses.add(avName);
-        debugLog(`videoScreen VC=${avName}`);
-        dumpMatchingMethods(avName, activeVC, /(?:ad|Ad|item|Item|video|Video|data|Data|model|Model|list|List|stream|Stream|insert|append|set|add)/, 14);
+        debugLog(`activeScreen VC=${avName}`);
+        dumpMatchingMethods(avName, activeVC, /(?:ad|Ad|item|Item|video|Video|data|Data|model|Model|list|List|stream|Stream)/, 12);
       }
       for (const lv of (views("UICollectionView") || []).concat(views("UITableView") || [])) {
         const ds = safeCall(lv, "dataSource");
         const dsName = safeClassName(ds);
         if (!dsName || dsName === "WBS3CollectionViewManager" || dumpedVideoClasses.has("DS:" + dsName)) continue;
-        if (/(?:Video|Story|Tiny|Stream|Player|Media|Ad|WBSV)/i.test(dsName) || /(?:Video|Story|Tiny|Stream)/i.test(safeClassName(lv))) {
-          dumpedVideoClasses.add("DS:" + dsName);
-          debugLog(`videoList ${safeClassName(lv)} ds=${dsName}`);
-          dumpMatchingMethods(dsName, ds, /(?:ad|Ad|item|Item|video|Video|status|Status|data|Data|model|Model|set|add|insert|append|update)/, 16);
-        }
+        dumpedVideoClasses.add("DS:" + dsName);
+        debugLog(`screenList ${safeClassName(lv)} ds=${dsName}`);
+        dumpMatchingMethods(dsName, ds, /(?:ad|Ad|item|Item|video|Video|status|Status|data|Data|model|Model|set|add|insert|append|update)/, 14);
       }
-      // 探测视频页上名称含 Ad / Promo / Sponsor 的视图
-      const adViews = [];
-      for (const v of (views("UIView") || [])) {
-        const cn = safeClassName(v);
-        if (/(?:Video.*Ad|Ad.*Video|Instream|PreRoll|MidRoll|AdPlugin|AdCard|AdBanner|LuckyMoney|RedPacket)/i.test(cn)) {
-          if (!adViews.includes(cn)) adViews.push(cn);
-        }
-      }
-      if (adViews.length) debugLog(`videoAdViews: ${adViews.slice(0, 10).join(", ")}`);
     }
   } catch (e) {
     debugLog(`runProbe err: ${e}`);
@@ -937,7 +886,7 @@ after(3.0, () => {
   if (pref("probe")) runProbe("init", false);
 });
 
-const stopVideoProbe = every(5, () => {
+const stopVideoProbe = every(6, () => {
   if (!pref("probe")) return;
   if (++probeTick > 10) {
     stopVideoProbe();
