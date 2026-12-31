@@ -19,7 +19,7 @@
 //   5. 底部「视频」Tab：优先走 iOS 18+/27 原生 UITab.setHidden:（不改 viewControllers 索引，不破坏任何图标），
 //      若当前微博未使用 UITab 则回退至受控 setViewControllers: 并记录 TabBar 诊断信息。
 
-const VERSION = "2.0.2";
+const VERSION = "2.0.3";
 let logBudget = 240;
 const say = msg => {
   if (logBudget > 0) {
@@ -100,11 +100,14 @@ const ALWAYS_GROUPS = {
 // ============================================================================
 const isClass = name => `CAST(SELF, "NSString") BEGINSWITH "<${name}:"`;
 const isVarClass = (v, name) => `CAST(${v}, "NSString") BEGINSWITH "<${name}:"`;
+// 微博模型类（如 WBStatus）可能重写 -description，用 ObjC KVC 原生 .class.description 精确匹配类名
+const isCls = name => `SELF.class.description == "${name}"`;
+const isVarCls = (v, name) => `(${v} != nil AND ${v}.class.description == "${name}")`;
 
-// 2A. 首页信息流 WBS3DataSource 广告过滤（经 2026 实机核验 adsLeft=0）
+// 2A. 首页/发现/我 统一 WBS3 广告过滤（使用 .class.description，不受自定义 -description 影响）
 function buildStatusAdClause(expr) {
   return (
-    `${expr} != nil AND ${isVarClass(expr, "WBStatus")} AND (` +
+    `${isVarCls(expr, "WBStatus")} AND (` +
     `${expr}.isAd == YES OR ${expr}.adState == 1 OR ` +
     `${expr}.statusTypeName CONTAINS "广告" OR ` +
     `${expr}.statusTypeName CONTAINS "廣告" OR ` +
@@ -116,36 +119,42 @@ function buildStatusAdClause(expr) {
 function buildViewDataAdClause(v) {
   const vd = `${v}.viewData`;
   const vdGuard =
-    `(${isVarClass(vd, "WBS3FeedCardData")} OR ` +
-    `${isVarClass(vd, "WBS3PicCellCardData")} OR ` +
-    `${isVarClass(vd, "WBS3SpanCardViewData")})`;
+    `(${isVarCls(vd, "WBS3FeedCardData")} OR ` +
+    `${isVarCls(vd, "WBS3PicCellCardData")} OR ` +
+    `${isVarCls(vd, "WBS3SpanCardViewData")})`;
   return (
-    `${vd} != nil AND ${vdGuard} AND (` +
+    `${vdGuard} AND (` +
     `(${buildStatusAdClause(`${vd}.status`)}) OR ` +
     `(${buildStatusAdClause(`${vd}.timelineItem`)}))`
   );
 }
 
+// 发现/热搜页实测轮播横幅广告卡（finder_window_CardType:118）
+function buildCellModelAdClause(v) {
+  return (
+    `${isVarCls(v, "WBS3CategoryCellModel")} AND (` +
+    `(${buildViewDataAdClause(v)}) OR ` +
+    `(${v}.itemId != nil AND ${v}.itemId BEGINSWITH "finder_window_CardType:118"))`
+  );
+}
+
 const CARD_GROUP_KEEP =
-  `(NOT (${isClass("WBSCellCardGroup")}) OR SUBQUERY(SELF.cards, $c, ` +
-  `(${isVarClass("$c", "WBS3FeedCard")} OR ${isVarClass("$c", "WBS3PicCellCard")} OR ${isVarClass("$c", "WBS3CellSpanCard")}) ` +
+  `(NOT (${isCls("WBSCellCardGroup")}) OR SUBQUERY(SELF.cards, $c, ` +
+  `(${isVarCls("$c", "WBS3FeedCard")} OR ${isVarCls("$c", "WBS3PicCellCard")} OR ${isVarCls("$c", "WBS3CellSpanCard")}) ` +
   `AND ${buildViewDataAdClause("$c")}).@count == 0)`;
 
-const ANY_GROUP_MODEL =
-  `(${isClass("WBS3CategoryDummyGroupModel")} OR ` +
-  `${isClass("WBS3CategoryGroupModel")} OR ` +
-  `${isClass("WBS3CategoryGridGroupModel")} OR ` +
-  `${isClass("WBS3CategoryStreamGroupModel")})`;
-
-const GROUP_MODEL_KEEP =
-  `(NOT (${ANY_GROUP_MODEL}) OR SUBQUERY(SELF.subItems, $m, ` +
-  `${isVarClass("$m", "WBS3CategoryCellModel")} AND ${buildViewDataAdClause("$m")}).@count == 0)`;
+const DUMMY_GROUP_KEEP =
+  `(NOT (${isCls("WBS3CategoryDummyGroupModel")}) OR SUBQUERY(SELF.subItems, $m, ` +
+  `${buildCellModelAdClause("$m")}).@count == 0)`;
 
 const DIRECT_MODEL_KEEP =
-  `(NOT (${isClass("WBS3CategoryCellModel")}) OR NOT (${buildViewDataAdClause("SELF")})) AND ` +
-  `(NOT (${isClass("WBStatus")}) OR NOT (${buildStatusAdClause("SELF")}))`;
+  `(NOT (${isCls("WBS3CategoryCellModel")}) OR NOT (${buildCellModelAdClause("SELF")})) AND ` +
+  `(NOT (${isCls("WBStatus")}) OR NOT (${buildStatusAdClause("SELF")}))`;
 
-const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, GROUP_MODEL_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
+const WBS3_FEED_KEEP = [CARD_GROUP_KEEP, DUMMY_GROUP_KEEP, DIRECT_MODEL_KEEP].join(" AND ");
+
+// 对多子项分组（WBS3CategoryGroupModel 等）只过滤其 subItems 中的广告子项，绝不误删同组正常热搜
+const WBS3_SUBITEM_KEEP = `NOT (${buildCellModelAdClause("SELF")})`;
 
 // 2B. UIKit UINavigationItem 左侧去「超话」— 搜索返回首页 0ms 零闪现
 const NAV_LEFT_KEEP =
@@ -177,6 +186,10 @@ const FILTER_GROUPS = {
     ["WBSquareStreamDataProvider", "onDataChange:toStreamModel:withProviderModel:providerModule:source:", 0, WBS3_FEED_KEEP],
     ["WBMyTabDataProvider", "handelData:streamData:source:type:", 0, WBS3_FEED_KEEP],
     ["WBMyTabDataProvider", "onDataChange:toListController:WithModule:source:andType:", 0, WBS3_FEED_KEEP],
+    ["WBS3CategoryGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
+    ["WBS3CategoryGridGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
+    ["WBS3CategoryStreamGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
+    ["WBS3CategoryDummyGroupModel", "setSubItems:", 0, WBS3_SUBITEM_KEEP],
   ],
   hideSuperTopic: [
     ["UINavigationItem", "setLeftBarButtonItems:", 0, NAV_LEFT_KEEP],
@@ -729,11 +742,22 @@ function probeVisibleWBS3Lists(tag) {
                 const pr = safeCall(st, "promotion");
                 if (isa || Number(adS) > 0 || stn || pr) {
                   adHits++;
-                  if (adHits <= 4) {
-                    debugLog(`${tag} WBS3[${wbs3Idx}] AD g[${gi}].s[${si}] ${sig} iid=${iid} adS=${adS} isAd=${isa} t=${stn} pr=${!!pr}`);
+                  if (adHits <= 3) {
+                    let predKeep = "?";
+                    try {
+                      const P = cls("NSPredicate");
+                      if (P) {
+                        const prd = P.predicateWithFormat_(WBS3_FEED_KEEP);
+                        predKeep = String(!!prd.evaluateWithObject_(g));
+                      }
+                    } catch (e) {
+                      predKeep = `err:${e}`;
+                    }
+                    const stDesc = String(safeCall(st, "description") || "").slice(0, 28).replace(/\s+/g, " ");
+                    debugLog(`${tag} WBS3[${wbs3Idx}] AD g[${gi}].s[${si}] adS=${adS} isAd=${isa} t=${stn} predKeep=${predKeep} stDesc="${stDesc}"`);
                   }
                 }
-              } else if (detailPrinted < 5 && (tag === "square" || tag === "mine")) {
+              } else if (detailPrinted < 6 && (tag === "square" || tag === "mine")) {
                 // 对发现/热搜与「我」的非 WBStatus 卡片，只读取顶层短标识，绝不整拷贝大字典
                 const vdName = safeClassName(vd);
                 const ctn = safeCall(vd, "cardTypeName") || safeCall(vd, "title") || safeCall(vd, "desc") || "";
@@ -827,7 +851,7 @@ if (pref("probe") && hasMethod("WBMyTabViewController", "viewDidAppear:")) {
     orig(anim);
     if (mineProbed || !pref("probe")) return;
     mineProbed = true;
-    after(0.8, () => {
+    after(0.4, () => {
       debugLog(`=== WBNoAds ${VERSION} mine probe ===`);
       probeVisibleWBS3Lists("mine");
     });

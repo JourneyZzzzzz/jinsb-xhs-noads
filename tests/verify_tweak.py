@@ -377,12 +377,14 @@ def main():
                 errors.append(f"{name}: filter() cannot target class method {cname} {sel} in jinsb 2.0")
 
         if pid == "com.ephs.wbnoads":
-            # Reconstruct WBS3_FEED_KEEP identically to WBNoAds/tweak.js and check balanced parens + guards
+            # Reconstruct WBS3_FEED_KEEP / WBS3_SUBITEM_KEEP / NAV_* identically to WBNoAds/tweak.js
             def wb_is_var(v, name):
                 return f'CAST({v}, "NSString") BEGINSWITH "<{name}:"'
+            def wb_cls(v, name):
+                return f'({v} != nil AND {v}.class.description == "{name}")'
             def wb_status(expr):
                 return (
-                    f'{expr} != nil AND {wb_is_var(expr, "WBStatus")} AND ('
+                    f'{wb_cls(expr, "WBStatus")} AND ('
                     f'{expr}.isAd == YES OR {expr}.adState == 1 OR '
                     f'{expr}.statusTypeName CONTAINS "广告" OR '
                     f'{expr}.statusTypeName CONTAINS "廣告" OR '
@@ -391,16 +393,19 @@ def main():
                 )
             def wb_vd(v):
                 vd = f'{v}.viewData'
-                vdg = f'({wb_is_var(vd, "WBS3FeedCardData")} OR {wb_is_var(vd, "WBS3PicCellCardData")} OR {wb_is_var(vd, "WBS3SpanCardViewData")})'
-                return f'{vd} != nil AND {vdg} AND (({wb_status(vd + ".status")}) OR ({wb_status(vd + ".timelineItem")}))'
-            cg = f'(NOT ({wb_is_var("SELF", "WBSCellCardGroup")}) OR SUBQUERY(SELF.cards, $c, ({wb_is_var("$c", "WBS3FeedCard")} OR {wb_is_var("$c", "WBS3PicCellCard")} OR {wb_is_var("$c", "WBS3CellSpanCard")}) AND {wb_vd("$c")}).@count == 0)'
-            any_gm = f'({wb_is_var("SELF", "WBS3CategoryDummyGroupModel")} OR {wb_is_var("SELF", "WBS3CategoryGroupModel")} OR {wb_is_var("SELF", "WBS3CategoryGridGroupModel")} OR {wb_is_var("SELF", "WBS3CategoryStreamGroupModel")})'
-            dg = f'(NOT ({any_gm}) OR SUBQUERY(SELF.subItems, $m, {wb_is_var("$m", "WBS3CategoryCellModel")} AND {wb_vd("$m")}).@count == 0)'
-            dm = f'(NOT ({wb_is_var("SELF", "WBS3CategoryCellModel")}) OR NOT ({wb_vd("SELF")})) AND (NOT ({wb_is_var("SELF", "WBStatus")}) OR NOT ({wb_status("SELF")}))'
+                vdg = f'({wb_cls(vd, "WBS3FeedCardData")} OR {wb_cls(vd, "WBS3PicCellCardData")} OR {wb_cls(vd, "WBS3SpanCardViewData")})'
+                return f'{vdg} AND (({wb_status(vd + ".status")}) OR ({wb_status(vd + ".timelineItem")}))'
+            def wb_cm(v):
+                return f'{wb_cls(v, "WBS3CategoryCellModel")} AND (({wb_vd(v)}) OR ({v}.itemId != nil AND {v}.itemId BEGINSWITH "finder_window_CardType:118"))'
+            cg = f'(NOT (SELF.class.description == "WBSCellCardGroup") OR SUBQUERY(SELF.cards, $c, ({wb_cls("$c", "WBS3FeedCard")} OR {wb_cls("$c", "WBS3PicCellCard")} OR {wb_cls("$c", "WBS3CellSpanCard")}) AND {wb_vd("$c")}).@count == 0)'
+            dg = f'(NOT (SELF.class.description == "WBS3CategoryDummyGroupModel") OR SUBQUERY(SELF.subItems, $m, {wb_cm("$m")}).@count == 0)'
+            dm = f'(NOT (SELF.class.description == "WBS3CategoryCellModel") OR NOT ({wb_cm("SELF")})) AND (NOT (SELF.class.description == "WBStatus") OR NOT ({wb_status("SELF")}))'
             wb_pred = " AND ".join([cg, dg, dm])
+            wb_sub_pred = f'NOT ({wb_cm("SELF")})'
             check_balanced(wb_pred, f"{name}/WBS3_FEED_KEEP", errors)
-            if 'CAST(SELF, "NSString") BEGINSWITH' not in wb_pred:
-                errors.append(f"{name}/WBS3_FEED_KEEP: missing CAST class guard")
+            check_balanced(wb_sub_pred, f"{name}/WBS3_SUBITEM_KEEP", errors)
+            if '.class.description ==' not in wb_pred:
+                errors.append(f"{name}/WBS3_FEED_KEEP: missing class.description guard")
             nav_left = (
                 f'(NOT ({wb_is_var("SELF", "UIBarButtonItem")}) OR ('
                 f'(SELF.accessibilityLabel == nil OR SELF.accessibilityLabel != "超话") AND '
