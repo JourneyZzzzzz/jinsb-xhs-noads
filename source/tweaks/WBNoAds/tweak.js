@@ -19,7 +19,7 @@
 //   5. 底部「视频」Tab：优先走 iOS 18+/27 原生 UITab.setHidden:（不改 viewControllers 索引，不破坏任何图标），
 //      若当前微博未使用 UITab 则回退至受控 setViewControllers: 并记录 TabBar 诊断信息。
 
-const VERSION = "2.0.0";
+const VERSION = "2.0.1";
 let logBudget = 240;
 const say = msg => {
   if (logBudget > 0) {
@@ -78,6 +78,10 @@ function sameObj(a, b) {
 // 1. 纯只读数据 Getter 拦截 (always) — 绝不拦任何 UIView initWithFrame: 或状态机方法
 // ============================================================================
 const ALWAYS_GROUPS = {
+  splash: [
+    ["WBAdManager", "scheduleLoadingServerAd", 0],
+    ["WBAdManager", "loadHomeViewPullRefreshAdModel", 0],
+  ],
   videoads: [
     ["WBVideoItem", "instreamAds", 0],
     ["WBVideoInstreamAdController", "preRollItems", 0],
@@ -650,6 +654,123 @@ function dumpMatchingMethods(label, obj, pattern, limit) {
   } catch (e) {}
 }
 
+// 抽出可复用的 WBS3 可见列表诊断函数（首页和发现/热搜页各最多运行一次，零轮询）
+function probeVisibleWBS3Lists(tag) {
+  try {
+    let wbs3Idx = 0;
+    for (const lv of (views("UICollectionView") || [])) {
+      const ds = safeCall(lv, "dataSource");
+      const dsName = safeClassName(ds);
+      if (!ds || !ds.__h) continue;
+      const win = safeCall(lv, "window");
+      const vis = !!(win && win.__h && !safeCall(lv, "isHidden"));
+      if (!dsName.includes("WBS3")) {
+        if (vis && tag !== "home") {
+          debugLog(`${tag} list lv=${safeClassName(lv)} ds=${dsName}`);
+          dumpMatchingMethods(dsName, ds, /(?:data|Data|item|Item|card|Card|ad|Ad|group|Group|hot|Hot|search|Search|set|update)/, 12);
+        }
+        continue;
+      }
+      const inner = safeCall(safeCall(ds, "context"), "dataSource");
+      const dp = safeCall(inner, "dataProvider");
+      const groups = safeCall(inner, "allGroups") || [];
+      debugLog(
+        `${tag} WBS3[${wbs3Idx}] vis=${vis} lv=${safeClassName(lv)} ds=${dsName} ` +
+        `inner=${safeClassName(inner)} dp=${safeClassName(dp)} groups=${groups.length}`
+      );
+      if (wbs3Idx === 0 || vis) {
+        if (dp && dp.__h) {
+          dumpMatchingMethods(
+            safeClassName(dp),
+            dp,
+            /(?:data|Data|item|Item|group|Group|status|Status|ad|Ad|parse|Parse|insert|append|update|set|feed|Feed|model|Model)/,
+            16
+          );
+        }
+        if (groups.length) {
+          const g0 = groups[0];
+          const g0Desc = String(safeCall(g0, "description") || "").slice(0, 48).replace(/\s+/g, " ");
+          const g0Cards = safeCall(g0, "cards") || [];
+          const g0Subs = safeCall(g0, "subItems") || [];
+          const g0Items = safeCall(g0, "items") || [];
+          debugLog(
+            `${tag} WBS3[${wbs3Idx}] g0=${safeClassName(g0)} desc="${g0Desc}" ` +
+            `cards=${g0Cards.length} subItems=${g0Subs.length} items=${g0Items.length}`
+          );
+          if (g0Cards.length) {
+            const c0 = g0Cards[0];
+            const vd0 = safeCall(c0, "viewData");
+            const im0 = safeCall(c0, "itemModel");
+            const st0 = safeCall(vd0, "status") || safeCall(vd0, "timelineItem");
+            debugLog(
+              `${tag} WBS3[${wbs3Idx}] g0.c0=${safeClassName(c0)} vd=${safeClassName(vd0)} ` +
+              `im=${safeClassName(im0)} st=${safeClassName(st0)}`
+            );
+          }
+          const seenTypes = new Set();
+          let adHits = 0;
+          for (let gi = 0; gi < Math.min(groups.length, 25); gi++) {
+            const g = groups[gi];
+            const cs = safeCall(g, "cards") || [];
+            for (const c of cs) {
+              const vd = safeCall(c, "viewData");
+              const st = safeCall(vd, "status") || safeCall(vd, "timelineItem");
+              const sig = `${safeClassName(g)}>${safeClassName(c)}>${safeClassName(vd)}>${safeClassName(st)}`;
+              if (!seenTypes.has(sig) && seenTypes.size < 8) seenTypes.add(sig);
+              if (st && st.__h) {
+                const adS = safeCall(st, "adState");
+                const isa = safeCall(st, "isAd");
+                const stn = safeCall(st, "statusTypeName");
+                const pr = safeCall(st, "promotion");
+                const am = safeCall(st, "adMark");
+                if (isa || Number(adS) > 0 || stn || pr || am) {
+                  adHits++;
+                  if (adHits <= 4) {
+                    debugLog(
+                      `${tag} WBS3[${wbs3Idx}] AD g[${gi}] ${sig} adState=${adS} isAd=${isa} type=${stn} promo=${!!pr} mark=${String(am || "").slice(0, 24)}`
+                    );
+                  }
+                }
+              }
+            }
+          }
+          debugLog(`${tag} WBS3[${wbs3Idx}] types=[${Array.from(seenTypes).join(" ; ")}] adHits=${adHits}`);
+        }
+        if (vis && lv.respondsToSelector_("visibleCells")) {
+          const vcells = lv.visibleCells() || [];
+          const vcInfo = vcells.slice(0, 6).map(cell => {
+            const card = safeCall(cell, "card");
+            const vd = safeCall(card, "viewData");
+            const st = safeCall(vd, "status") || safeCall(vd, "timelineItem");
+            const tagTxt = st && st.__h
+              ? `adS=${safeCall(st, "adState")},isAd=${safeCall(st, "isAd")},t=${safeCall(st, "statusTypeName")},pr=${!!safeCall(st, "promotion")}`
+              : `noSt`;
+            return `${safeClassName(cell)}/${safeClassName(card)}/${safeClassName(vd)}(${tagTxt})`;
+          });
+          if (vcInfo.length) debugLog(`${tag} WBS3[${wbs3Idx}] visibleCells: ${vcInfo.join(" | ")}`);
+        }
+      }
+      wbs3Idx++;
+    }
+    if (tag !== "home") {
+      for (const tv of (views("UITableView") || [])) {
+        const win = safeCall(tv, "window");
+        if (!win || !win.__h || safeCall(tv, "isHidden")) continue;
+        const ds = safeCall(tv, "dataSource");
+        const dsName = safeClassName(ds);
+        if (!dsName) continue;
+        debugLog(`${tag} table lv=${safeClassName(tv)} ds=${dsName}`);
+        dumpMatchingMethods(dsName, ds, /(?:data|Data|card|Card|ad|Ad|item|Item|section|Section|group|Group|cell|Cell)/, 12);
+        const vcells = safeCall(tv, "visibleCells") || [];
+        const tInfo = vcells.slice(0, 6).map(c => safeClassName(c));
+        if (tInfo.length) debugLog(`${tag} table cells: ${tInfo.join(", ")}`);
+      }
+    }
+  } catch (e) {
+    debugLog(`probeVisibleWBS3Lists(${tag}) err: ${e}`);
+  }
+}
+
 function runOneShotProbe() {
   if (!pref("probe")) return;
   try {
@@ -659,27 +780,7 @@ function runOneShotProbe() {
       const modernTabs = safeCall(root, "tabs") || [];
       const tb = safeCall(root, "tabBar");
       const tbItems = safeCall(tb, "items") || [];
-      const vcs = safeCall(root, "viewControllers") || [];
-      debugLog(
-        `tabRoot=${safeClassName(root)} mode=${tabMode} modernTabs=${modernTabs.length} ` +
-        `tabBar=${safeClassName(tb)} tbItems=${tbItems.length}`
-      );
-      const itemInfo = vcs.map((vc, i) => {
-        const tbi = safeCall(vc, "tabBarItem");
-        const img = safeCall(tbi, "image");
-        const sel = safeCall(tbi, "selectedImage");
-        const isz = safeCall(img, "size");
-        const ssz = safeCall(sel, "size");
-        const szTxt = Array.isArray(isz) ? `${Math.round(isz[0])}x${Math.round(isz[1])}` : "nil";
-        const sszTxt = Array.isArray(ssz) ? `${Math.round(ssz[0])}x${Math.round(ssz[1])}` : "nil";
-        const rm = img ? safeCall(img, "renderingMode") : "-";
-        return `${i}:${tabKey(vc)}[tbi=${safeClassName(tbi)},img=${szTxt},sel=${sszTxt},rm=${rm}]`;
-      });
-      debugLog(`tabItems: ${itemInfo.join(" | ")}`);
-      const tbSubs = (safeCall(tb, "subviews") || []).map(v => `${safeClassName(v)}(h=${!!safeCall(v, "isHidden")})`);
-      debugLog(`tabBar.subviews: ${tbSubs.join(", ")}`);
-      dumpMatchingMethods(safeClassName(root), root, /(?:tab|Tab|item|Item|icon|Icon|skin|Skin|overlay|Overlay|update|reload)/, 14);
-      if (tb) dumpMatchingMethods(safeClassName(tb), tb, /(?:tab|Tab|item|Item|icon|Icon|button|Button|skin|Skin|layout)/, 12);
+      debugLog(`tabRoot=${safeClassName(root)} mode=${tabMode} modernTabs=${modernTabs.length} tbItems=${tbItems.length}`);
     }
 
     const homeVC = getHomeVC();
@@ -690,17 +791,37 @@ function runOneShotProbe() {
       debugLog(`homeNav left=[${l.join(",")}] right=[${r.join(",")}]`);
     }
 
-    // 检查是否存在上游开屏广告管理类（便于下版在创建窗口前彻底拦截）
-    for (const cname of ["WBAdSdkManager", "WBAdManager", "WBAdSdkFlashAdManager", "WBAdSdkConfig", "WBAdCacheManager", "WBFlashAdManager"]) {
-      const c = cls(cname);
-      if (c) {
-        debugLog(`found adClass: ${cname}`);
-        dumpMatchingMethods(cname, c, /(?:splash|Splash|flash|Flash|show|Show|enable|Enable|load|Load|can|should)/, 10);
-      }
-    }
+    probeVisibleWBS3Lists("home");
   } catch (e) {
     debugLog(`probe err: ${e}`);
   }
+}
+
+// 仅 probe=1 时安装一次性发现/热搜页与「我」页探针（零轮询，各只运行一次）
+let squareProbed = false;
+if (pref("probe") && hasMethod("WBSSquareViewController", "viewDidAppear:")) {
+  installHook("WBSSquareViewController", "viewDidAppear:", (self, orig, anim) => {
+    orig(anim);
+    if (squareProbed || !pref("probe")) return;
+    squareProbed = true;
+    after(0.8, () => {
+      debugLog(`=== WBNoAds ${VERSION} square/hotsearch probe ===`);
+      probeVisibleWBS3Lists("square");
+    });
+  });
+}
+
+let mineProbed = false;
+if (pref("probe") && hasMethod("WBMyTabViewController", "viewDidAppear:")) {
+  installHook("WBMyTabViewController", "viewDidAppear:", (self, orig, anim) => {
+    orig(anim);
+    if (mineProbed || !pref("probe")) return;
+    mineProbed = true;
+    after(0.8, () => {
+      debugLog(`=== WBNoAds ${VERSION} mine probe ===`);
+      probeVisibleWBS3Lists("mine");
+    });
+  });
 }
 
 // 仅 probe=1 时安装一次性视频流数据源探针（绝无轮询，仅在用户首次打开视频流时打印一次 dataProvider）
